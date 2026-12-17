@@ -3,40 +3,106 @@
 // MKBEventsRegister) and, only when aks=1 is set, a user client that answers the state queries of the unchanged
 // libaks/MobileKeyBag truthfully for this environment: no keybag, no passcode, nothing locked. Key wrapping is software,
 // keyed from the platform identity, so the keychain works and its items survive a restart. Nothing protects that identity:
-// this offers no hardware data protection and must not be taken for secure storage. Keybag, passcode and reference-key
-// operations stay unsupported.
+// this offers no hardware data protection and must not be taken for secure storage.
 //
 // Answers (selectors and layouts read from the unchanged target's libaks/MobileKeyBag, see docs/touch-nt36532e.md; the set that is
 // enough for the system daemons on iOS 16.7 was established on hardware by github.com/dipa-studio/ios-sweet, whose notes document it):
-//   0, 4, 5, 9, 12, 13, 26, 27, 55, 101, 102   succeed, no outputs (open handshake, bag/assertion/notify bookkeeping)
+//   0, 4, 5, 12, 13, 26, 27, 55, 101, 102      succeed, no outputs (open handshake, bag/assertion/notify bookkeeping)
+//   8, 32    aks_lock_device(device, now)          on macOS (or native_aks_soft_screen_lock() > 0), latch soft screen-lock
+//                                                  state on device handles (-3..0) without disturbing key wrapping or state queries;
+//                                                  unsupported elsewhere.
+//   9        aks_unlock_device(device, pwd, len)   succeeds on iPadOS/unlocked state; while macOS soft screen-lock is latched,
+//                                                  empty-passcode calls (MKBUnlockDevice(NULL, NULL)) return kIOReturnNotPermitted
+//                                                  so loginwindow presents the Lock Screen login UI on wake, while non-empty
+//                                                  passcode calls clear the latch and succeed.
 //   14       aks_get_system                        scalar out: system keybag handle 0 (keybagd then needs no systembag.kb)
 //   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
 //   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
 //            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4, sls = lock state (0 unlocked; 3 would be "no passcode").
+//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3) return kIOReturnNotFound
+//            so LocalAuthentication verifies the login password via PAM/OpenDirectory without altering the device state.
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
 //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
+//   43       aks_ref_key_*                         gated by aks-refkey / native_aks_ref_key_enabled (default on iPadOS/iOS):
+//                                                  canonical DER/ACL engine with authenticated encrypted 'UXRK'/'UXRC' payloads
 //   160      aks_enable_cache_flow                 succeeds, no outputs
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+#include <pexpert/pexpert.h>
+#include <sys/random.h>
+#endif
+#include "NativeKeyStoreRefKey.h"
+
 extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
+extern "C" int native_aks_per_user_not_found(void) __attribute__((weak_import));
+extern "C" int native_aks_soft_screen_lock(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) int native_aks_ref_key_enabled(void) { return -1; }
 extern "C" void native_aks_call(uint32_t selector, int32_t result);
+extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) __attribute__((weak_import));
 extern "C" void native_aks_opened(void);
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 
 namespace {
-constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
+constexpr uint32_t kSelDeviceState = 17, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
+constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40;
+constexpr uint32_t kSelRefKey = 43, kSelCacheFlow = 160;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
-constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0; // kIOReturnNotFound -> MobileKeyBag -8 (NotFound)
+constexpr IOReturn kAksNotPermitted = (IOReturn)0xe00002e2;
+constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;
+volatile uint32_t gSoftDeviceLocked = 0;
+
+bool perUserNotFoundEnabled() {
+    if (&native_aks_per_user_not_found) {
+        int mode = native_aks_per_user_not_found();
+        if (mode >= 0) return mode > 0;
+    }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return true;
+#else
+    return false;
+#endif
+}
+bool softScreenLockEnabled() {
+    if (&native_aks_soft_screen_lock) {
+        int mode = native_aks_soft_screen_lock();
+        if (mode >= 0) return mode > 0;
+    }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return true;
+#else
+    return false;
+#endif
+}
+bool refKeyEnabled() {
+    int mode = native_aks_ref_key_enabled();
+    if (mode >= 0) return mode > 0;
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    uint32_t arg = 0;
+    if (PE_parse_boot_argn("aks-refkey", &arg, sizeof arg)) return arg != 0;
+#endif
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return false;
+#else
+    return true;
+#endif
+}
+bool isPerUserBag(uint64_t rawHandle) {
+    uint32_t low = static_cast<uint32_t>(rawHandle);
+    int32_t bag = 0;
+    __builtin_memcpy(&bag, &low, sizeof bag);
+    return bag < -3;
+}
 
 // Self-contained so wrapping does not depend on when the kernel's crypto provider registers.
 class Sha256 {
@@ -123,7 +189,9 @@ void wrapTag(const uint8_t key[32], const uint8_t *plain, size_t n, uint8_t tag[
     uint8_t digest[32];
     const uint8_t label = 'T';
     Sha256 hash;
-    hash.update(key, 32); hash.update(&label, 1); hash.update(plain, n); hash.final(digest);
+    hash.update(key, 32); hash.update(&label, 1);
+    if (plain && n) hash.update(plain, n);
+    hash.final(digest);
     for (size_t i = 0; i < kTagBytes; ++i) tag[i] = digest[i];
 }
 void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8_t *in, uint8_t *out, size_t n) {
@@ -137,6 +205,43 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
         for (size_t i = 0; i < 32 && at + i < n; ++i) out[at + i] = in[at + i] ^ digest[i];
     }
 }
+void sha256Parts(const uint8_t *p0, size_t n0, const uint8_t *p1, size_t n1,
+                 const uint8_t *p2, size_t n2, const uint8_t *p3, size_t n3,
+                 uint8_t digestOut[32]) {
+    Sha256 hash;
+    if (p0 && n0) hash.update(p0, n0);
+    if (p1 && n1) hash.update(p1, n1);
+    if (p2 && n2) hash.update(p2, n2);
+    if (p3 && n3) hash.update(p3, n3);
+    hash.final(digestOut);
+}
+bool refKeyRandomBytes(uint8_t *dst, size_t len) {
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    read_random(dst, static_cast<unsigned int>(len));
+    return true;
+#else
+    static volatile uint64_t counter = 1;
+    uint8_t key[32];
+    if (!deviceKey(key)) return false;
+    static const char domain[] = "UXRK-RNG";
+    for (size_t off = 0; off < len; off += 32) {
+        uint64_t seq = __atomic_fetch_add(&counter, 1u, __ATOMIC_RELAXED);
+        uint8_t seqLe[8];
+        for (unsigned i = 0; i < 8; ++i) seqLe[i] = static_cast<uint8_t>(seq >> (8 * i));
+        uint8_t digest[32];
+        Sha256 hash;
+        hash.update(key, sizeof key);
+        hash.update(domain, sizeof domain - 1);
+        hash.update(seqLe, sizeof seqLe);
+        hash.final(digest);
+        size_t take = (len - off < 32) ? (len - off) : 32;
+        memcpy(dst + off, digest, take);
+    }
+    unixnu::aks_refkey::wipeBytes(key, sizeof key);
+    return true;
+#endif
+}
+
 IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
     if (args->structureOutputDescriptor) {
         if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
@@ -183,6 +288,39 @@ IOReturn bagUuid(IOExternalMethodArguments *args) {
     hash.update(key, 32); hash.update(&label, 1); hash.final(digest);
     args->scalarOutputCount = 0;
     return writeOutput(args, digest, 16);
+}
+IOReturn refKeyCall(IOExternalMethodArguments *args) {
+    if (!refKeyEnabled()) return kAksUnsupported;
+    if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0 ||
+        !args->structureInput || !args->structureInputSize) {
+        return kIOReturnBadArgument;
+    }
+    const unixnu::aks_refkey::CryptoOps crypto = {
+        deviceKey,
+        sha256Parts,
+        wrapTag,
+        wrapStream,
+        refKeyRandomBytes,
+    };
+    uint8_t outRaw[3584];
+    unixnu::aks_refkey::DerBuf outBuf{outRaw, sizeof outRaw};
+    int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));
+    int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(
+        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);
+    if (rc != unixnu::aks_refkey::kReturnSuccess) {
+        unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
+        return static_cast<IOReturn>(rc);
+    }
+    IOReturn writeRc = kIOReturnSuccess;
+    if (outBuf.len > 0) {
+        writeRc = writeOutput(args, outBuf.data, outBuf.len);
+    } else if (args->structureOutputDescriptor) {
+        args->structureOutputDescriptorSize = 0;
+    } else {
+        args->structureOutputSize = 0;
+    }
+    unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
+    return writeRc;
 }
 
 struct DerWriter {
@@ -238,10 +376,41 @@ public:
         else switch (selector) {
         // Handshake right after IOServiceOpen (a failure makes libaks drop the connection and reopen on every call), and the
         // bag/assertion/notification calls that need no answer in an environment without keybags.
-        case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:
+        case 0: case 4: case 5: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:
             args->scalarOutputCount = 0;
             rc = kIOReturnSuccess;
             break;
+        case kSelLockDevice:
+        case kSelLockDeviceNow:
+            if (!softScreenLockEnabled()) break;
+            if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (isPerUserBag(args->scalarInput[0])) {
+                rc = perUserNotFoundEnabled() ? kAksNotFound : kAksUnsupported;
+                break;
+            }
+            __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
+            rc = kIOReturnSuccess;
+            break;
+        case kSelUnlockDevice: {
+            args->scalarOutputCount = 0;
+            if (!softScreenLockEnabled()) {
+                rc = kIOReturnSuccess;
+                break;
+            }
+            bool hasPasscode = (args->scalarInputCount >= 3 && args->scalarInput &&
+                                args->scalarInput[1] != 0 && args->scalarInput[2] != 0) ||
+                               (args->structureInput && args->structureInputSize > 0);
+            if (__atomic_load_n(&gSoftDeviceLocked, __ATOMIC_ACQUIRE) != 0 && !hasPasscode) {
+                rc = kAksNotPermitted;
+                break;
+            }
+            if (hasPasscode) __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+            rc = kIOReturnSuccess;
+            break;
+        }
         case kSelGetSystem:
             if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }
             args->scalarOutput[0] = kSystemHandle;
@@ -255,11 +424,12 @@ public:
             break;
         case kSelDeviceState:
         case kSelExtendedDeviceState: {
-            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
-            // Per-user macOS session keybags use negative uid handles (< -3; -3 is device_keybag_handle, 0 is system).
-            // No per-user SEP keybag exists here; return kIOReturnNotFound so MobileKeyBag reports NotFound (-8) and
-            // LocalAuthentication verifies macOS user passwords through OpenDirectory instead of a missing MKB bag.
-            if (args->scalarInputCount == 1 && args->scalarInput && (int32_t)args->scalarInput[0] < -3) {
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
+                (args->scalarInputCount == 1 && !args->scalarInput)) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
                 rc = kAksNotFound;
                 break;
             }
@@ -277,9 +447,13 @@ public:
             args->scalarOutput[0] = 0;
             rc = kIOReturnSuccess;
             break;
+        case kSelRefKey: rc = refKeyCall(args); break;
         default: break;
         }
+        uint32_t reportedInCount = (args && args->scalarInput) ? args->scalarInputCount : 0;
+        uint64_t reportedIn0 = reportedInCount ? args->scalarInput[0] : 0;
         native_aks_call(selector, (int32_t)rc);
+        if (&native_aks_call_detail) native_aks_call_detail(selector, reportedInCount, reportedIn0, (int32_t)rc);
         return rc;
     }
 };

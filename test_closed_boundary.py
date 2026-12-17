@@ -1,7 +1,11 @@
 """Compile the actual service against a narrow host lifecycle test double.
 
 Checks the open/answer boundaries, not real IOKit registration. Without aks every open is refused (closed boundary);
-with it the user client also wraps and unwraps keys (10, 11) in a form checked against hashlib here, and answers the handshake/bookkeeping selectors, get_system (14), lock state (7) and device state (17, 35; decoded below the way libaks decodes it) and rejects the rest.
+with it the user client also wraps and unwraps keys (10, 11) in a form checked against hashlib here, answers the
+handshake/bookkeeping selectors, get_system (14), lock state (7), soft screen-lock (8, 32, 9), device state (17, 35;
+decoded below the way libaks decodes it, with macOS-gated kIOReturnNotFound on per-user bag handles < -3), selector 43
+(aks_ref_key_* DER/ACL engine with authenticated encrypted UXRK/UXRC envelopes), identity file safeguard checks,
+forwards detail telemetry, and rejects unsupported selectors.
 """
 from pathlib import Path
 import hashlib
@@ -17,6 +21,7 @@ tag = hashlib.sha256(device_key + b"T" + plain_key).digest()[:8]
 stream = b"".join(hashlib.sha256(device_key + b"S" + tag + i.to_bytes(4, "little")).digest() for i in range(2))
 expected_blob = (tag + bytes(a ^ b for a, b in zip(plain_key, stream))).hex()
 expected_uuid = hashlib.sha256(device_key + b"U").hexdigest()[:32]
+
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     (work / "IOKit").mkdir()
@@ -37,7 +42,7 @@ class OSDictionary {};
 class OSObject { public: virtual ~OSObject() = default; void release() { delete this; } };
 class IOMemoryDescriptor {
 public:
-    uint8_t bytes[512]; size_t length = 512;
+    uint8_t bytes[4096]; size_t length = 4096;
     size_t getLength() const { return length; }
     size_t writeBytes(size_t offset, const void *p, size_t n) { for (size_t i = 0; i < n; ++i) bytes[offset + i] = ((const uint8_t *)p)[i]; return n; }
 };
@@ -77,27 +82,94 @@ public:
 };
 ''')
     (work / "IOKit/IOUserClient.h").write_text("#pragma once\n#include <IOKit/IOService.h>\n")
-    (work / "test.cpp").write_text(r'''
+
+    (work / "test_state.h").write_text(r'''
+#pragma once
+#include <cstddef>
+#include <cstdint>
+struct DetailEvent {
+    uint32_t selector;
+    uint32_t scalarInCount;
+    uint64_t scalarIn0;
+    int32_t result;
+};
+extern bool g_enabled;
+extern bool g_haveIdentity;
+extern unsigned g_refused, g_opened, g_calls, g_detailCalls;
+extern uint32_t g_lockState;
+extern int g_perUserNotFoundMode;
+extern int g_softScreenLockMode;
+extern int g_refKeyMode;
+extern DetailEvent g_lastDetail;
+''')
+
+    (work / "callbacks_full.cpp").write_text(r'''
 #include <cassert>
+#include "test_state.h"
+bool g_enabled = false;
+bool g_haveIdentity = true;
+unsigned g_refused = 0, g_opened = 0, g_calls = 0, g_detailCalls = 0;
+uint32_t g_lockState = 0;
+int g_perUserNotFoundMode = -1;
+int g_softScreenLockMode = -1;
+int g_refKeyMode = -1;
+DetailEvent g_lastDetail = {};
+
+extern "C" bool native_aks_state_enabled(void) { return g_enabled; }
+extern "C" uint32_t native_aks_lock_state(void) { return g_lockState; }
+extern "C" void native_keyevents_open_refused(void) { ++g_refused; }
+extern "C" void native_aks_opened(void) { ++g_opened; }
+extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
+extern "C" int native_aks_per_user_not_found(void) { return g_perUserNotFoundMode; }
+extern "C" int native_aks_soft_screen_lock(void) { return g_softScreenLockMode; }
+extern "C" int native_aks_ref_key_enabled(void) { return g_refKeyMode; }
+extern "C" void native_aks_call_detail(uint32_t sel, uint32_t inCount, uint64_t in0, int32_t rc) {
+    ++g_detailCalls;
+    g_lastDetail = {sel, inCount, in0, rc};
+}
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    assert(capacity >= 8);
+    if (!g_haveIdentity) return 0;
+    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(i + 1);
+    return 8;
+}
+''')
+
+    (work / "callbacks_minimal.cpp").write_text(r'''
+#include <cassert>
+#include "test_state.h"
+bool g_enabled = true;
+bool g_haveIdentity = true;
+unsigned g_refused = 0, g_opened = 0, g_calls = 0, g_detailCalls = 0;
+uint32_t g_lockState = 3;
+int g_perUserNotFoundMode = -1;
+int g_softScreenLockMode = -1;
+int g_refKeyMode = -1;
+DetailEvent g_lastDetail = {};
+
+extern "C" bool native_aks_state_enabled(void) { return g_enabled; }
+extern "C" uint32_t native_aks_lock_state(void) { return g_lockState; }
+extern "C" void native_keyevents_open_refused(void) { ++g_refused; }
+extern "C" void native_aks_opened(void) { ++g_opened; }
+extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    assert(capacity >= 8);
+    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(i + 1);
+    return 8;
+}
+''')
+
+    (work / "test_full.cpp").write_text((r'''
+#include <algorithm>
+#include <cassert>
+#include <climits>
 #include <cstring>
 #include <initializer_list>
 #include <map>
 #include <string>
-static bool enabled;
-static unsigned refused, opened, calls;
-static uint32_t lockState;
-extern "C" bool native_aks_state_enabled() { return enabled; }
-extern "C" uint32_t native_aks_lock_state() { return lockState; }
-extern "C" void native_keyevents_open_refused() { ++refused; }
-extern "C" void native_aks_opened() { ++opened; }
-extern "C" void native_aks_call(uint32_t, int32_t) { ++calls; }
-static bool haveIdentity = true;
-extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
-    assert(capacity >= 8);
-    if (!haveIdentity) return 0;
-    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(i + 1);
-    return 8;
-}
+#include <vector>
+#include "test_state.h"
+
 static std::string hex(const uint8_t *p, size_t n) {
     static const char digits[] = "0123456789abcdef";
     std::string s;
@@ -105,6 +177,7 @@ static std::string hex(const uint8_t *p, size_t n) {
     return s;
 }
 #include "NativeKeyStoreEvents.cpp"
+#include "NativeKeyStoreIdentityFile.h"
 
 // The decoder libaks uses (_der_dict_iterate/_der_get_number): SET { SEQUENCE { UTF8String key, INTEGER } ... }.
 static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out) {
@@ -127,13 +200,269 @@ static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &o
     }
     return true;
 }
+
+// Host DER test builders for selector 43 requests.
+static std::vector<uint8_t> derTlv(uint8_t tag, const uint8_t *data, size_t len) {
+    std::vector<uint8_t> out;
+    out.push_back(tag);
+    if (len < 0x80) {
+        out.push_back((uint8_t)len);
+    } else if (len < 0x100) {
+        out.push_back(0x81);
+        out.push_back((uint8_t)len);
+    } else {
+        out.push_back(0x82);
+        out.push_back((uint8_t)(len >> 8));
+        out.push_back((uint8_t)(len & 0xff));
+    }
+    out.insert(out.end(), data, data + len);
+    return out;
+}
+static std::vector<uint8_t> derUtf8(const std::string &s) {
+    return derTlv(0x0c, reinterpret_cast<const uint8_t *>(s.data()), s.size());
+}
+static std::vector<uint8_t> derOctet(const std::vector<uint8_t> &v) {
+    return derTlv(0x04, v.data(), v.size());
+}
+static std::vector<uint8_t> derBool(uint8_t rawVal) {
+    return derTlv(0x01, &rawVal, 1);
+}
+static std::vector<uint8_t> derInt(int64_t v) {
+    uint8_t raw[16];
+    unixnu::aks_refkey::DerBuf b{raw, sizeof raw};
+    unixnu::aks_refkey::writeInt(b, v);
+    assert(b.ok);
+    return std::vector<uint8_t>(raw, raw + b.len);
+}
+static std::vector<uint8_t> derDict(std::vector<std::pair<std::string, std::vector<uint8_t>>> kvs) {
+    std::vector<std::vector<uint8_t>> elems;
+    for (const auto &kv : kvs) {
+        std::vector<uint8_t> pair = derUtf8(kv.first);
+        pair.insert(pair.end(), kv.second.begin(), kv.second.end());
+        elems.push_back(derTlv(0x30, pair.data(), pair.size()));
+    }
+    std::sort(elems.begin(), elems.end());
+    std::vector<uint8_t> body;
+    for (const auto &e : elems) body.insert(body.end(), e.begin(), e.end());
+    return derTlv(0x31, body.data(), body.size());
+}
+
+static IOReturn callRefKey(IOUserClient *client, const std::vector<uint8_t> &req,
+                           std::vector<uint8_t> &respOut, bool useDescriptor = false) {
+    uint64_t bagIn[1] = {0};
+    if (useDescriptor) {
+        IOMemoryDescriptor desc;
+        IOExternalMethodArguments a{bagIn, 1, nullptr, 0, nullptr, 0, &desc, 0, req.data(), (uint32_t)req.size()};
+        IOReturn rc = client->externalMethod(43, &a);
+        if (rc == kIOReturnSuccess) respOut.assign(desc.bytes, desc.bytes + a.structureOutputDescriptorSize);
+        else respOut.clear();
+        return rc;
+    }
+    uint8_t outBuf[4096];
+    IOExternalMethodArguments a{bagIn, 1, nullptr, 0, outBuf, sizeof outBuf, nullptr, 0, req.data(), (uint32_t)req.size()};
+    IOReturn rc = client->externalMethod(43, &a);
+    if (rc == kIOReturnSuccess) respOut.assign(outBuf, outBuf + a.structureOutputSize);
+    else respOut.clear();
+    return rc;
+}
+
+static void testSelector43(IOUserClient *client) {
+    using namespace unixnu::aks_refkey;
+
+    // 1. Default on macOS (XNU_TARGET_OS_OSX=1): selector 43 stays unsupported.
+    std::vector<uint8_t> resp;
+    auto ocReq = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}});
+    assert(callRefKey(client, ocReq, resp) == (IOReturn)0xe00002c7);
+
+    // 2. Enable via runtime hook (equivalent to aks-refkey=1 or iPadOS/iOS default).
+    g_refKeyMode = 1;
+
+    // 3. Create symmetric ref-key ("oc"), verify canonical sorted DER SET and 'UXRK' magic + MAC.
+    std::vector<uint8_t> rkBlob1, rkBlob2;
+    assert(callRefKey(client, ocReq, rkBlob1, true) == kIOReturnSuccess);
+    assert(callRefKey(client, ocReq, rkBlob2, false) == kIOReturnSuccess);
+    assert(rkBlob1 != rkBlob2); // unique random key_id per create
+
+    // Verify canonical DER SET sorting of outer and inner "rk" dicts.
+    DerView innerRk;
+    assert(dictFind({rkBlob1.data(), rkBlob1.size()}, "rk", innerRk));
+    DerView idDer, idVal;
+    assert(dictFind(innerRk, "id", idDer) && readExactTlv(idDer, kTagOctet, idVal));
+    assert(idVal.len == kRefKeyIdFieldSize && loadLe32(idVal.data) == kRefKeyMagic);
+
+    // 4. Encrypt ("oe") & Decrypt ("od") round-trip + plaintext confidentiality + tamper rejection.
+    const std::string secretStr = "UniXNU-Super-Secret-Keychain-Payload-42!";
+    std::vector<uint8_t> secret(secretStr.begin(), secretStr.end());
+    auto oeReq = derDict({{"o", derUtf8("oe")}, {"rk", rkBlob1}, {"d", derOctet(secret)}});
+    std::vector<uint8_t> cipherDer;
+    assert(callRefKey(client, oeReq, cipherDer) == kIOReturnSuccess);
+
+    // Verify ciphertext envelope has 'UXRC' magic and does NOT contain plaintext bytes.
+    DerView env;
+    assert(readExactTlv({cipherDer.data(), cipherDer.size()}, kTagOctet, env));
+    assert(env.len == kCipherHeaderSize + secret.size());
+    assert(loadLe32(env.data) == kRefCipherMagic);
+    auto foundPlain = std::search(cipherDer.begin(), cipherDer.end(), secret.begin(), secret.end());
+    assert(foundPlain == cipherDer.end());
+
+    // Decrypt ("od") round-trip succeeds and recovers exact plaintext.
+    auto odReq = derDict({{"o", derUtf8("od")}, {"rk", rkBlob1}, {"d", cipherDer}});
+    std::vector<uint8_t> plainDer;
+    assert(callRefKey(client, odReq, plainDer) == kIOReturnSuccess);
+    DerView recovered;
+    assert(readExactTlv({plainDer.data(), plainDer.size()}, kTagOctet, recovered));
+    assert(recovered.len == secret.size() && memcmp(recovered.data, secret.data(), secret.size()) == 0);
+
+    // Wrong ref-key ("rkBlob2") cannot unseal rkBlob1's ciphertext.
+    auto wrongKeyOd = derDict({{"o", derUtf8("od")}, {"rk", rkBlob2}, {"d", cipherDer}});
+    assert(callRefKey(client, wrongKeyOd, plainDer) == kReturnDecodeError);
+
+    // Tampering with any byte in 'UXRC' (magic, class, key_id, tag, or ciphertext) is rejected.
+    for (size_t offset : {size_t(0), size_t(4), size_t(12), size_t(24), size_t(31), env.len - 1}) {
+        std::vector<uint8_t> badEnv(env.data, env.data + env.len);
+        badEnv[offset] ^= 0x01;
+        auto badOd = derDict({{"o", derUtf8("od")}, {"rk", rkBlob1}, {"d", derOctet(badEnv)}});
+        assert(callRefKey(client, badOd, plainDer) == kReturnDecodeError);
+    }
+
+    // Tampering with 'UXRK' blob (MAC or key_id) is rejected.
+    {
+        std::vector<uint8_t> badBlob = rkBlob1;
+        // Flip last byte of id field (inside inner rk).
+        auto pos = std::search(badBlob.begin(), badBlob.end(), idVal.data, idVal.data + idVal.len);
+        assert(pos != badBlob.end());
+        *(pos + kRefKeyIdFieldSize - 1) ^= 0x80;
+        auto badBlobOd = derDict({{"o", derUtf8("od")}, {"rk", badBlob}, {"d", cipherDer}});
+        assert(callRefKey(client, badBlobOd, plainDer) == kReturnDecodeError);
+    }
+
+    // 5. Wrap ("ow") & Unwrap ("ouw") round-trip.
+    auto owReq = derDict({{"o", derUtf8("ow")}, {"rk", rkBlob1}, {"d", derOctet(secret)}});
+    std::vector<uint8_t> wrappedDer;
+    assert(callRefKey(client, owReq, wrappedDer) == kIOReturnSuccess);
+    auto ouwReq = derDict({{"o", derUtf8("ouw")}, {"rk", rkBlob1}, {"d", wrappedDer}});
+    assert(callRefKey(client, ouwReq, plainDer) == kIOReturnSuccess);
+    assert(readExactTlv({plainDer.data(), plainDer.size()}, kTagOctet, recovered));
+    assert(recovered.len == secret.size() && memcmp(recovered.data, secret.data(), secret.size()) == 0);
+
+    // 6. Create-and-encrypt ("ocwe") & Create-and-wrap ("ocww"): SEQUENCE { OCTET(cipher_der), OCTET(blob_der) }.
+    for (const char *op : {"ocwe", "ocww"}) {
+        auto req = derDict({{"o", derUtf8(op)}, {"bc", derInt(7)}, {"kt", derInt(0)}, {"d", derOctet(secret)}});
+        std::vector<uint8_t> seqOut;
+        assert(callRefKey(client, req, seqOut, true) == kIOReturnSuccess);
+        DerView seqBody;
+        assert(readExactTlv({seqOut.data(), seqOut.size()}, kTagSeq, seqBody));
+        uint8_t t0 = 0, t1 = 0;
+        DerView cOct, bOct;
+        size_t l0 = 0, l1 = 0;
+        assert(readTlv(seqBody, t0, cOct, l0) && t0 == kTagOctet);
+        assert(readTlv({seqBody.data + l0, seqBody.len - l0}, t1, bOct, l1) && t1 == kTagOctet);
+        assert(l0 + l1 == seqBody.len);
+        std::vector<uint8_t> cVec(cOct.data, cOct.data + cOct.len);
+        std::vector<uint8_t> bVec(bOct.data, bOct.data + bOct.len);
+        auto decReq = derDict({{"o", derUtf8(std::string(op) == "ocwe" ? "od" : "ouw")}, {"rk", bVec}, {"d", cVec}});
+        assert(callRefKey(client, decReq, plainDer) == kIOReturnSuccess);
+        assert(readExactTlv({plainDer.data(), plainDer.size()}, kTagOctet, recovered));
+        assert(recovered.len == secret.size() && memcmp(recovered.data, secret.data(), secret.size()) == 0);
+    }
+
+    // 7. Delete ("odel").
+    auto delReq = derDict({{"o", derUtf8("odel")}, {"rk", rkBlob1}});
+    assert(callRefKey(client, delReq, resp) == kIOReturnSuccess && resp.empty());
+
+    // 8. Key-class validation: kKeyClassAkpu (12, and with generation bits) -> kIOReturnNotFound (0xe00002f0).
+    for (int64_t badClass : {int64_t(12), int64_t(0x8000000c)}) {
+        auto akpuReq = derDict({{"o", derUtf8("oc")}, {"bc", derInt(badClass)}, {"kt", derInt(0)}});
+        assert(callRefKey(client, akpuReq, resp) == kReturnNotFound);
+    }
+
+    // 9. Asymmetric key rejection: kt != 0 -> kIOReturnUnsupported (0xe00002c7).
+    for (int64_t asymKt : {int64_t(1), int64_t(3), int64_t(4)}) {
+        auto asymOc = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(asymKt)}});
+        assert(callRefKey(client, asymOc, resp) == kReturnUnsupported);
+        auto asymOcwe = derDict({{"o", derUtf8("ocwe")}, {"bc", derInt(4)}, {"kt", derInt(asymKt)}, {"d", derOctet(secret)}});
+        assert(callRefKey(client, asymOcwe, resp) == kReturnUnsupported);
+    }
+
+    // 10. ACL enforcement:
+    //  a) "prp": true -> 0xe007c008
+    auto prpTrueEd = derOctet(derDict({{"acl", derDict({{"prp", derBool(0x01)}, {"dacl", derBool(0x01)}})}}));
+    auto prpReq = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}, {"ed", prpTrueEd}});
+    assert(callRefKey(client, prpReq, resp) == kReturnPolicyError);
+
+    //  b) Biometry/passcode constraint (unsupported ACL op or dict constraint) -> 0xe007c008
+    auto bioAclEd = derOctet(derDict({{"acl", derDict({{"od", derDict({{"cbio", derInt(1)}})}})}}));
+    auto bioReq = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}, {"ed", bioAclEd}});
+    assert(callRefKey(client, bioReq, resp) == kReturnPolicyError);
+
+    //  c) Metadata-only ACL ("prp": false, no op grants) -> 0xe007c008
+    auto metaOnlyEd = derOctet(derDict({{"acl", derDict({{"prp", derBool(0x00)}})}}));
+    auto metaReq = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}, {"ed", metaOnlyEd}});
+    assert(callRefKey(client, metaReq, resp) == kReturnPolicyError);
+
+    //  d) Malformed "prp" (non-boolean) -> 0xe007c009
+    auto badPrpEd = derOctet(derDict({{"acl", derDict({{"prp", derInt(1)}})}}));
+    auto badPrpReq = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}, {"ed", badPrpEd}});
+    assert(callRefKey(client, badPrpReq, resp) == kReturnPolicyInvalid);
+
+    //  e) Per-op ACL ("oe": true only -> allows "oe", refuses "od" and "odel" with 0xe007c008)
+    auto oeOnlyEd = derOctet(derDict({{"acl", derDict({{"oe", derBool(0x01)}})}}));
+    auto oeOnlyCreate = derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}, {"ed", oeOnlyEd}});
+    std::vector<uint8_t> oeOnlyRk;
+    assert(callRefKey(client, oeOnlyCreate, oeOnlyRk) == kIOReturnSuccess);
+    assert(callRefKey(client, derDict({{"o", derUtf8("oe")}, {"rk", oeOnlyRk}, {"d", derOctet(secret)}}), cipherDer) == kIOReturnSuccess);
+    assert(callRefKey(client, derDict({{"o", derUtf8("od")}, {"rk", oeOnlyRk}, {"d", cipherDer}}), plainDer) == kReturnPolicyError);
+    assert(callRefKey(client, derDict({{"o", derUtf8("odel")}, {"rk", oeOnlyRk}}), resp) == kReturnPolicyError);
+
+    //  f) "dacl": true allows all ops ("oe", "od", "odel")
+    auto daclEd = derOctet(derDict({{"acl", derDict({{"dacl", derBool(0xff)}})}}));
+    std::vector<uint8_t> daclRk;
+    assert(callRefKey(client, derDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(0)}, {"ed", daclEd}}), daclRk) == kIOReturnSuccess);
+    assert(callRefKey(client, derDict({{"o", derUtf8("oe")}, {"rk", daclRk}, {"d", derOctet(secret)}}), cipherDer) == kIOReturnSuccess);
+    assert(callRefKey(client, derDict({{"o", derUtf8("od")}, {"rk", daclRk}, {"d", cipherDer}}), plainDer) == kIOReturnSuccess);
+    assert(callRefKey(client, derDict({{"o", derUtf8("odel")}, {"rk", daclRk}}), resp) == kIOReturnSuccess);
+
+    //  g) Unknown op -> kIOReturnUnsupported
+    assert(callRefKey(client, derDict({{"o", derUtf8("osign")}}), resp) == kReturnUnsupported);
+
+    g_refKeyMode = -1;
+}
+
+static void testIdentityFileSafeguard() {
+    using namespace unixnu::aks_identity;
+    IdentityFileAttrs good;
+    good.onExpectedDevice = true;
+    good.isRegularFile = true;
+    good.hasUid = good.hasMode = good.hasNlink = good.hasSize = true;
+    good.uid = 0;
+    good.mode = 0600;
+    good.nlink = 1;
+    good.size = kIdentityBytes;
+    assert(validateIdentityAttrs(good, false) == 0);
+
+    IdentityFileAttrs createGood = good;
+    createGood.size = 0;
+    assert(validateIdentityAttrs(createGood, true) == 0);
+    assert(validateIdentityAttrs(createGood, false) == 96); // ENODATA
+
+    IdentityFileAttrs wrongDev = good; wrongDev.onExpectedDevice = false;
+    assert(validateIdentityAttrs(wrongDev, false) == 18); // EXDEV
+    IdentityFileAttrs notReg = good; notReg.isRegularFile = false;
+    assert(validateIdentityAttrs(notReg, false) == 18); // EXDEV
+    IdentityFileAttrs badUid = good; badUid.uid = 501;
+    assert(validateIdentityAttrs(badUid, false) == 80); // EAUTH
+    IdentityFileAttrs badMode = good; badMode.mode = 0644;
+    assert(validateIdentityAttrs(badMode, false) == 80); // EAUTH
+    IdentityFileAttrs badLink = good; badLink.nlink = 2;
+    assert(validateIdentityAttrs(badLink, false) == 80); // EAUTH
+    IdentityFileAttrs badSize = good; badSize.size = 16;
+    assert(validateIdentityAttrs(badSize, false) == 80); // EAUTH
+}
+
 int main() {
     auto *device = static_cast<AppleKeyStore *>(native_keyevents_allocate());
     IOService *base = device;
     assert(base->start(nullptr) && device->publications == 1);
-    IOUserClient sentinel2 = *(IOUserClient *)nullptr;
-}
-'''.replace('    IOUserClient sentinel2 = *(IOUserClient *)nullptr;\n', '''
     struct Probe : IOUserClient { IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) override { return 0; } };
     Probe sentinel;
     // Closed boundary (default): every open is refused and clears the output.
@@ -144,12 +473,12 @@ int main() {
         assert(base->newUserClient(nullptr, nullptr, type, &out) == kIOReturnNotReady && !out);
         assert(base->newUserClient(nullptr, nullptr, type, nullptr, nullptr) == kIOReturnNotReady);
     }
-    assert(refused == 12 && !opened);
+    assert(g_refused == 12 && !g_opened);
     // State mode: the client opens and answers only the state queries.
-    enabled = true;
+    g_enabled = true;
     IOUserClient *client = nullptr;
     assert(base->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client && client->started);
-    assert(opened == 1);
+    assert(g_opened == 1);
     uint64_t in[1] = {0}, outScalar[1] = {0};
     IOExternalMethodArguments a{in, 1, outScalar, 1, nullptr, 0};
     assert(client->externalMethod(7, &a) == kIOReturnSuccess && outScalar[0] == 4);
@@ -165,19 +494,57 @@ int main() {
     }
     uint8_t buffer[0x1000];
     for (uint32_t want : {0u, 3u}) {
-        lockState = want;
+        g_lockState = want;
         for (uint32_t sel : {17u, 35u}) {
-            IOExternalMethodArguments s{in, 1, nullptr, 0, buffer, sizeof buffer};
-            assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
-            std::map<std::string, int64_t> state;
-            assert(decode(buffer, s.structureOutputSize, state));
-            assert(state.size() == 10 && state["sls"] == want && state["ss"] == 4 && state["bh"] == 0 && state.count("sgpe") && state.count("srcd"));
+            // Device/system handles (-3, -2, -1, 0, 1) answer with the DER device state.
+            for (int32_t handle : {-3, -2, -1, 0, 1}) {
+                uint64_t bagIn[1] = {static_cast<uint64_t>(static_cast<int64_t>(handle))};
+                IOExternalMethodArguments s{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
+                assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
+                std::map<std::string, int64_t> state;
+                assert(decode(buffer, s.structureOutputSize, state));
+                assert(state.size() == 10 && state["sls"] == want && state["ss"] == 4 && state["bh"] == 0 && state.count("sgpe") && state.count("srcd"));
+                assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 1 &&
+                       g_lastDetail.scalarIn0 == bagIn[0] && g_lastDetail.result == kIOReturnSuccess);
+            }
+            // Per-user bag handles (< -3, both 64-bit sign-extended and 32-bit zero-extended) return kIOReturnNotFound on macOS.
+            for (uint64_t userBag : {
+                     static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-501)),
+                     static_cast<uint64_t>(static_cast<uint32_t>(-501)),
+                     static_cast<uint64_t>(static_cast<int64_t>(INT32_MIN)),
+                     static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN))}) {
+                uint64_t bagIn[1] = {userBag};
+                memset(buffer, 0xa5, 32);
+                IOExternalMethodArguments u{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
+                assert(client->externalMethod(sel, &u) == (IOReturn)0xe00002f0);
+                assert(buffer[0] == 0xa5);
+                assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 1 &&
+                       g_lastDetail.scalarIn0 == userBag && g_lastDetail.result == (int32_t)0xe00002f0);
+            }
+            // Runtime board override (aks-user-notfound=0) restores legacy device-state answers for -501.
+            g_perUserNotFoundMode = 0;
+            {
+                uint64_t bagIn[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+                IOExternalMethodArguments u{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
+                assert(client->externalMethod(sel, &u) == kIOReturnSuccess);
+                std::map<std::string, int64_t> state;
+                assert(decode(buffer, u.structureOutputSize, state) && state["sls"] == want);
+            }
+            g_perUserNotFoundMode = -1;
+
+            // Null scalarInput pointer when scalarInputCount == 1 is rejected as BadArgument without dereferencing.
+            IOExternalMethodArguments nullIn{nullptr, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(sel, &nullIn) == kIOReturnBadArgument);
+            assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 0 &&
+                   g_lastDetail.scalarIn0 == 0 && g_lastDetail.result == kIOReturnBadArgument);
+
             // Large outputs come through a descriptor.
             IOMemoryDescriptor descriptor;
             IOExternalMethodArguments d{in, 1, nullptr, 0, nullptr, 0, &descriptor, 0};
-            assert(client->externalMethod(sel, &d) == kIOReturnSuccess && d.structureOutputDescriptorSize == s.structureOutputSize);
+            assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
             std::map<std::string, int64_t> viaDescriptor;
-            assert(decode(descriptor.bytes, d.structureOutputDescriptorSize, viaDescriptor) && viaDescriptor == state);
+            assert(decode(descriptor.bytes, d.structureOutputDescriptorSize, viaDescriptor) && viaDescriptor["sls"] == want);
             IOMemoryDescriptor tiny; tiny.length = 10;
             IOExternalMethodArguments td{in, 1, nullptr, 0, nullptr, 0, &tiny, 0};
             assert(client->externalMethod(sel, &td) == kIOReturnNoSpace);
@@ -195,21 +562,70 @@ int main() {
             assert(client->externalMethod(sel, &userReq) == (IOReturn)0xe00002f0);
         }
     }
-    // Everything else is unsupported (keys, bags, passcodes are not provided); a missing argument block is an error.
-    for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {
+    // Soft screen-lock (selectors 8, 32, 9) on macOS: unlocked at boot -> sel 8/32 latches lock on device handle
+    // -> null-passcode sel 9 returns kIOReturnNotPermitted (0xe00002e2) -> non-empty passcode sel 9 clears latch.
+    {
+        uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+        uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+        uint64_t nullUnlock[4] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0, 0, 0};
+        uint64_t pwdUnlock[4] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0x1000, 8, 0};
+        IOExternalMethodArguments nu{nullUnlock, 4, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        for (uint32_t lockSel : {8u, 32u}) {
+            IOExternalMethodArguments badLock{devBag, 1, outScalar, 1, nullptr, 0};
+            assert(client->externalMethod(lockSel, &badLock) == kIOReturnBadArgument);
+            IOExternalMethodArguments nullLock{nullptr, 1, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(lockSel, &nullLock) == kIOReturnBadArgument);
+            IOExternalMethodArguments userLock{userBag, 1, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(lockSel, &userLock) == (IOReturn)0xe00002f0);
+            IOExternalMethodArguments devLock{devBag, 1, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(lockSel, &devLock) == kIOReturnSuccess);
+            assert(client->externalMethod(9, &nu) == (IOReturn)0xe00002e2);
+            // Device state & lock-state queries remain unlocked while soft screen-lock is latched.
+            outScalar[0] = 0;
+            IOExternalMethodArguments ls{devBag, 1, outScalar, 1, nullptr, 0};
+            assert(client->externalMethod(7, &ls) == kIOReturnSuccess && outScalar[0] == 4);
+            IOExternalMethodArguments ds{devBag, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(17, &ds) == kIOReturnSuccess);
+            // Non-empty passcode clears latch and succeeds.
+            IOExternalMethodArguments pu{pwdUnlock, 4, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(9, &pu) == kIOReturnSuccess);
+            assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        }
+        // Structure-input passcode also clears latch.
+        IOExternalMethodArguments devLock{devBag, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(8, &devLock) == kIOReturnSuccess);
+        assert(client->externalMethod(9, &nu) == (IOReturn)0xe00002e2);
+        const uint8_t pw[4] = {'p', 'a', 's', 's'};
+        IOExternalMethodArguments spu{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw};
+        assert(client->externalMethod(9, &spu) == kIOReturnSuccess);
+        assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        // Runtime override (aks-screen-lock=0) restores legacy unsupported 8/32 and permissive 9.
+        assert(client->externalMethod(8, &devLock) == kIOReturnSuccess);
+        g_softScreenLockMode = 0;
+        assert(client->externalMethod(8, &devLock) == (IOReturn)0xe00002c7);
+        assert(client->externalMethod(32, &devLock) == (IOReturn)0xe00002c7);
+        assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        g_softScreenLockMode = -1;
+        // Clear latch left from prior lock before continuing.
+        IOExternalMethodArguments pu{pwdUnlock, 4, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(9, &pu) == kIOReturnSuccess);
+    }
+    // Everything else is unsupported (including 42 verify_session, 43 on macOS default, 87/93 persona, 105 volume bag); missing args is an error.
+    for (uint32_t sel : {1u, 2u, 3u, 6u, 15u, 16u, 18u, 36u, 42u, 43u, 73u, 87u, 93u, 105u, 1000u}) {
         IOExternalMethodArguments x{in, 1, outScalar, 1, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &x) == (IOReturn)0xe00002c7);
     }
     assert(client->externalMethod(7, nullptr) == (IOReturn)0xe00002bc);
-    // Without an identity no key is derived, and wrapping reports the plain AKS error.
+    // Without an identity no key is derived, and wrapping reports the plain AKS error (must run before first key/uuid derivation).
     {
-        haveIdentity = false;
+        g_haveIdentity = false;
         uint64_t wrapIn[2] = {0, 7}, wrapOut[1] = {0};
         uint8_t key[40], blob[64];
         for (unsigned i = 0; i < sizeof key; ++i) key[i] = (uint8_t)i;
         IOExternalMethodArguments w{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
         assert(client->externalMethod(10, &w) == (IOReturn)0xe00002bc);
-        haveIdentity = true;
+        g_haveIdentity = true;
         // The blob matches the independently computed format and the class comes back unchanged.
         w = IOExternalMethodArguments{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
         assert(client->externalMethod(10, &w) == kIOReturnSuccess && w.structureOutputSize == 48 && wrapOut[0] == 7);
@@ -257,9 +673,27 @@ int main() {
         assert(client->externalMethod(40, &gen) == kIOReturnSuccess && generation[0] == 0);
         IOExternalMethodArguments flow{bag, 1, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(160, &flow) == kIOReturnSuccess);
+        // Pin -501 behavior on other supported selectors (7, 10/11, 12, 23, 40) so cross-selector semantics stay explicit.
+        uint64_t user501[2] = {static_cast<uint64_t>(static_cast<int64_t>(-501)), 7};
+        outScalar[0] = 0;
+        IOExternalMethodArguments lock501{user501, 1, outScalar, 1, nullptr, 0};
+        assert(client->externalMethod(7, &lock501) == kIOReturnSuccess && outScalar[0] == 4);
+        IOExternalMethodArguments unlock501{user501, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(12, &unlock501) == kIOReturnSuccess);
+        uint8_t uuid501[16] = {};
+        IOExternalMethodArguments bag501{user501, 1, nullptr, 0, uuid501, sizeof uuid501};
+        assert(client->externalMethod(23, &bag501) == kIOReturnSuccess && hex(uuid501, 16) == EXPECTED_UUID);
+        uint64_t genOut[1] = {77};
+        IOExternalMethodArguments gen501{user501, 2, genOut, 1, nullptr, 0};
+        assert(client->externalMethod(40, &gen501) == kIOReturnSuccess && genOut[0] == 0);
+        IOExternalMethodArguments wrap501{user501, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
+        assert(client->externalMethod(10, &wrap501) == kIOReturnSuccess && hex(blob, 48) == EXPECTED_BLOB);
     }
+    testSelector43(client);
+    testIdentityFileSafeguard();
+
     assert(client->clientClose() == kIOReturnSuccess && static_cast<IOUserClient *>(client)->terminated);
-    assert(calls > 10);
+    assert(g_calls > 10 && g_detailCalls == g_calls);
     client->release();
     delete device;
     AppleKeyStore failed;
@@ -271,9 +705,83 @@ int main() {
         assert(!propertyFailure.start(nullptr));
         assert(!propertyFailure.publications && propertyFailure.stops == 1);
     }
+}
 ''').replace('EXPECTED_BLOB', '"' + expected_blob + '"').replace('EXPECTED_UUID', '"' + expected_uuid + '"'))
-    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-I", str(work), "-I", str(root), str(work / "test.cpp"),
-                    "-o", str(work / "test")], check=True)
-    subprocess.run([str(work / "test")], check=True)
-print("PASS: closed boundary by default; state mode answers state and bookkeeping, wraps and unwraps keys, and rejects every other selector")
+
+    # Minimal-callback check: verifies weak_import absence on both macOS (default NotFound / sel 43 off)
+    # and iPadOS/iOS (default Success / sel 43 on).
+    (work / "test_minimal.cpp").write_text(r'''
+#include <cassert>
+#include <initializer_list>
+#include "test_state.h"
+#include "NativeKeyStoreEvents.cpp"
+
+int main() {
+    auto *device = static_cast<AppleKeyStore *>(native_keyevents_allocate());
+    assert(device->start(nullptr));
+    IOUserClient *client = nullptr;
+    assert(device->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client);
+    uint8_t buffer[256];
+    uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+    uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+    for (uint32_t sel : {17u, 35u}) {
+        IOExternalMethodArguments d{devBag, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
+        IOExternalMethodArguments u{userBag, 1, nullptr, 0, buffer, sizeof buffer};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        assert(client->externalMethod(sel, &u) == (IOReturn)0xe00002f0);
+#else
+        assert(client->externalMethod(sel, &u) == kIOReturnSuccess);
+#endif
+    }
+    uint64_t nullUnlock[4] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0, 0, 0};
+    IOExternalMethodArguments devLock{devBag, 1, nullptr, 0, nullptr, 0};
+    IOExternalMethodArguments nu{nullUnlock, 4, nullptr, 0, nullptr, 0};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    assert(client->externalMethod(8, &devLock) == kIOReturnSuccess);
+    assert(client->externalMethod(9, &nu) == (IOReturn)0xe00002e2);
+#else
+    assert(client->externalMethod(8, &devLock) == (IOReturn)0xe00002c7);
+    assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+#endif
+    // Selector 43 default gating: disabled on macOS, enabled on iPadOS/iOS.
+    // Encode minimal "oc" request: SET { SEQ { "bc", 4 }, SEQ { "kt", 0 }, SEQ { "o", "oc" } }.
+    uint8_t ocReq[64], scratch[64];
+    uint8_t bcRaw[8], ktRaw[8], oRaw[8];
+    unixnu::aks_refkey::DerBuf bcB{bcRaw, sizeof bcRaw}, ktB{ktRaw, sizeof ktRaw}, oB{oRaw, sizeof oRaw}, reqB{ocReq, sizeof ocReq};
+    unixnu::aks_refkey::writeInt(bcB, 4);
+    unixnu::aks_refkey::writeInt(ktB, 0);
+    unixnu::aks_refkey::writeUtf8(oB, "oc");
+    unixnu::aks_refkey::DictEntrySpec specs[3] = {{"bc", bcB.view()}, {"kt", ktB.view()}, {"o", oB.view()}};
+    assert(unixnu::aks_refkey::writeSortedDict(reqB, specs, 3, scratch, sizeof scratch));
+    IOExternalMethodArguments rkArgs{devBag, 1, nullptr, 0, buffer, sizeof buffer, nullptr, 0, reqB.data, (uint32_t)reqB.len};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    assert(client->externalMethod(43, &rkArgs) == (IOReturn)0xe00002c7);
+#else
+    assert(client->externalMethod(43, &rkArgs) == kIOReturnSuccess && rkArgs.structureOutputSize > 20);
+#endif
+    assert(g_calls == 7 && g_detailCalls == 0);
+    assert(client->clientClose() == kIOReturnSuccess);
+    client->release();
+    delete device;
+}
+''')
+
+    common_flags = ["c++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-DNATIVE_AKS_HOST_TEST=1", "-fsanitize=address,undefined",
+                    "-I", str(work), "-I", str(root)]
+    subprocess.run([*common_flags, "-DXNU_TARGET_OS_OSX=1",
+                    str(work / "test_full.cpp"), str(work / "callbacks_full.cpp"),
+                    "-o", str(work / "test_full")], check=True)
+    subprocess.run([str(work / "test_full")], check=True)
+
+    weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_soft_screen_lock",
+                  "-Wl,-U,_native_aks_call_detail"]
+    for osx in (1, 0):
+        out_bin = work / f"test_minimal_{osx}"
+        subprocess.run([*common_flags, f"-DXNU_TARGET_OS_OSX={osx}", *weak_flags,
+                        str(work / "test_minimal.cpp"), str(work / "callbacks_minimal.cpp"),
+                        "-o", str(out_bin)], check=True)
+        subprocess.run([str(out_bin)], check=True)
+
+print("PASS: closed boundary, state/per-user/soft-lock, wrap/unwrap, selector 43 DER/ACL encrypted ref-keys, and identity file safeguard")

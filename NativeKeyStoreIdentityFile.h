@@ -7,8 +7,8 @@
 // existing valid identity is loaded read-only without creating new files on disk.
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
 
 namespace unixnu::aks_identity {
 

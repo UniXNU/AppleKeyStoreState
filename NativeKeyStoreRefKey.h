@@ -8,9 +8,9 @@
 // wrapTag, and wrapStream) so payloads are never stored in plaintext.
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
 
 namespace unixnu::aks_refkey {
 

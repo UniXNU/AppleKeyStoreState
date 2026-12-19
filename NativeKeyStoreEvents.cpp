@@ -9,7 +9,7 @@
 // enough for the system daemons on iOS 16.7 was established on hardware by github.com/dipa-studio/ios-sweet, whose notes document it):
 //   0, 4, 5, 12, 13, 26, 27, 55, 101, 102      succeed, no outputs (open handshake, bag/assertion/notify bookkeeping)
 //   8, 32    aks_lock_device(device, now)          on macOS (or native_aks_soft_screen_lock() > 0), latch soft screen-lock
-//                                                  state on device handles (-3..0) without disturbing key wrapping or state queries;
+//                                                  state on device/system handles (-3..0, -6) without disturbing key wrapping or state queries;
 //                                                  unsupported elsewhere.
 //   9        aks_unlock_device(device, pwd, len)   succeeds on iPadOS/unlocked state; while macOS soft screen-lock is latched,
 //                                                  empty-passcode calls (MKBUnlockDevice(NULL, NULL)) return kIOReturnNotPermitted
@@ -19,11 +19,15 @@
 //   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
 //   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
 //            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4, sls = lock state (0 unlocked; 3 would be "no passcode").
-//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3) return kIOReturnNotFound
-//            so LocalAuthentication verifies the login password via PAM/OpenDirectory without altering the device state.
+//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3, excluding
+//            AKSHandle.systemKeychain = -6) return kIOReturnNotFound so LocalAuthentication verifies the login
+//            password via PAM/OpenDirectory without breaking dasd/ProactiveSupport system keychain queries (-6).
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
+//   31       aks_get_configuration                 scalar in: optional bag; struct out: DER SET of configuration entries
+//                                                  (etp, epp, [guuid], mua, cf, bd, [uuuid], gp=0, cpg=0; enables
+//                                                  MKBDeviceGetGracePeriod so macOS Lock Screen settings loads).
 //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
 //   43       aks_ref_key_*                         gated by aks-refkey / native_aks_ref_key_enabled (default on iPadOS/iOS):
 //                                                  canonical DER/ACL engine with authenticated encrypted 'UXRK'/'UXRC' payloads
@@ -49,13 +53,14 @@ extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 
 namespace {
 constexpr uint32_t kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
-constexpr uint32_t kSelDeviceState = 17, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
+constexpr uint32_t kSelDeviceState = 17, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40;
 constexpr uint32_t kSelRefKey = 43, kSelCacheFlow = 160;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
+constexpr int32_t kSystemKeychainHandle = -6;         // AKSHandle.systemKeychain (macOS DeviceHandle=6, queried by dasd/ProactiveSupport)
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
 constexpr IOReturn kAksNotPermitted = (IOReturn)0xe00002e2;
@@ -101,7 +106,7 @@ bool isPerUserBag(uint64_t rawHandle) {
     uint32_t low = static_cast<uint32_t>(rawHandle);
     int32_t bag = 0;
     __builtin_memcpy(&bag, &low, sizeof bag);
-    return bag < -3;
+    return bag < -3 && bag != kSystemKeychainHandle;
 }
 
 // Self-contained so wrapping does not depend on when the kernel's crypto provider registers.
@@ -244,8 +249,13 @@ bool refKeyRandomBytes(uint8_t *dst, size_t len) {
 
 IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
     if (args->structureOutputDescriptor) {
-        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
-        args->structureOutputDescriptor->writeBytes(0, data, n);
+        IOMemoryDescriptor *memory = args->structureOutputDescriptor;
+        if (n > memory->getLength()) return kIOReturnNoSpace;
+        IOReturn prep = memory->prepare();
+        if (prep != kIOReturnSuccess) return prep;
+        size_t wrote = memory->writeBytes(0, data, n);
+        memory->complete();
+        if (wrote != n) return kIOReturnVMError;
         args->structureOutputDescriptorSize = (uint32_t)n;
         return kIOReturnSuccess;
     }
@@ -344,6 +354,24 @@ size_t entrySize(const char *key, uint64_t value) {
     size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
     return 2 + body;
 }
+size_t octetEntrySize(const char *key, size_t vl) {
+    size_t kl = 0; while (key[kl]) ++kl;
+    size_t body = (2 + kl) + (2 + vl);
+    return 2 + body;
+}
+void putIntEntry(DerWriter &w, const char *key, uint64_t value) {
+    uint8_t c[9]; size_t kl = 0; while (key[kl]) ++kl;
+    size_t il = derIntegerContent(value, c);
+    w.put(0x30); w.len((2 + kl) + (2 + il));
+    w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)key[i]);
+    w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
+}
+void putOctetEntry(DerWriter &w, const char *key, const uint8_t *val, size_t vl) {
+    size_t kl = 0; while (key[kl]) ++kl;
+    w.put(0x30); w.len((2 + kl) + (2 + vl));
+    w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)key[i]);
+    w.put(0x04); w.put((uint8_t)vl); for (size_t i = 0; i < vl; ++i) w.put(val[i]);
+}
 }  // namespace
 
 // DER SET of SEQUENCE{UTF8String, INTEGER}. Returns the length, or 0 when the buffer is too small.
@@ -355,13 +383,29 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
     for (const Entry &e : entries) total += entrySize(e.key, e.value);
     DerWriter w{out, capacity};
     w.put(0x31); w.len(total);
-    for (const Entry &e : entries) {
-        uint8_t c[9]; size_t kl = 0; while (e.key[kl]) ++kl;
-        size_t il = derIntegerContent(e.value, c);
-        w.put(0x30); w.len((2 + kl) + (2 + il));
-        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)e.key[i]);
-        w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
-    }
+    for (const Entry &e : entries) putIntEntry(w, e.key, e.value);
+    return w.ok ? w.n : 0;
+}
+
+// DER SET of SEQUENCE{UTF8String, INTEGER|OCTET STRING} for aks_get_configuration (selector 31).
+// Matches macOS AppleKeyStore defaults (gp=0 -> MKBDeviceGetGracePeriod returns { GracePeriod = 0; }).
+extern "C" size_t native_aks_encode_config(uint8_t *out, size_t capacity, const uint8_t *groupUuid, const uint8_t *userUuid) {
+    size_t total = entrySize("etp", 172800) + entrySize("epp", 604800) +
+                   entrySize("mua", 10) + entrySize("cf", 1) + entrySize("bd", 5) +
+                   entrySize("gp", 0) + entrySize("cpg", 0);
+    if (groupUuid) total += octetEntrySize("guuid", 16);
+    if (userUuid) total += octetEntrySize("uuuid", 16);
+    DerWriter w{out, capacity};
+    w.put(0x31); w.len(total);
+    putIntEntry(w, "etp", 172800);
+    putIntEntry(w, "epp", 604800);
+    if (groupUuid) putOctetEntry(w, "guuid", groupUuid, 16);
+    putIntEntry(w, "mua", 10);
+    putIntEntry(w, "cf", 1);
+    putIntEntry(w, "bd", 5);
+    if (userUuid) putOctetEntry(w, "uuuid", userUuid, 16);
+    putIntEntry(w, "gp", 0);
+    putIntEntry(w, "cpg", 0);
     return w.ok ? w.n : 0;
 }
 
@@ -442,6 +486,32 @@ public:
         case kSelWrapKey: rc = wrapKey(args); break;
         case kSelUnwrapKey: rc = unwrapKey(args); break;
         case kSelBagUuid: rc = bagUuid(args); break;
+        case kSelGetConfiguration: {
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
+                (args->scalarInputCount == 1 && !args->scalarInput)) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
+                rc = kAksNotFound;
+                break;
+            }
+            uint8_t key[32], guuid[32], uuuid[32];
+            const uint8_t *gp = nullptr, *up = nullptr;
+            if (deviceKey(key)) {
+                const uint8_t gl = 'G', ul = 'U';
+                Sha256 hg, hu;
+                hg.update(key, 32); hg.update(&gl, 1); hg.final(guuid);
+                hu.update(key, 32); hu.update(&ul, 1); hu.final(uuuid);
+                gp = guuid;
+                up = uuuid;
+            }
+            uint8_t der[192];
+            size_t n = native_aks_encode_config(der, sizeof der, gp, up);
+            if (!n) { rc = kIOReturnNoSpace; break; }
+            rc = writeOutput(args, der, n);
+            break;
+        }
         case kSelGeneration:
             if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) { rc = kIOReturnBadArgument; break; }
             args->scalarOutput[0] = 0;

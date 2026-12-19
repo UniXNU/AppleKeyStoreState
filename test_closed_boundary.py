@@ -21,12 +21,14 @@ tag = hashlib.sha256(device_key + b"T" + plain_key).digest()[:8]
 stream = b"".join(hashlib.sha256(device_key + b"S" + tag + i.to_bytes(4, "little")).digest() for i in range(2))
 expected_blob = (tag + bytes(a ^ b for a, b in zip(plain_key, stream))).hex()
 expected_uuid = hashlib.sha256(device_key + b"U").hexdigest()[:32]
+expected_guuid = hashlib.sha256(device_key + b"G").hexdigest()[:32]
 
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     (work / "IOKit").mkdir()
     (work / "IOKit/IOService.h").write_text(r'''
 #pragma once
+#include <cassert>
 #include <cstdint>
 #include <cstddef>
 using UInt32 = uint32_t;
@@ -38,13 +40,27 @@ constexpr IOReturn kIOReturnBadArgument = -8;
 constexpr IOReturn kIOReturnNoSpace = -9;
 constexpr IOReturn kIOReturnNoMemory = -10;
 constexpr IOReturn kIOReturnError = -11;
+constexpr IOReturn kIOReturnVMError = -12;
 class OSDictionary {};
 class OSObject { public: virtual ~OSObject() = default; void release() { delete this; } };
 class IOMemoryDescriptor {
 public:
     uint8_t bytes[4096]; size_t length = 4096;
+    int wireCount = 0; unsigned prepares = 0, completes = 0;
+    IOReturn prepareResult = kIOReturnSuccess;
+    size_t maxWrite = 4096;
     size_t getLength() const { return length; }
-    size_t writeBytes(size_t offset, const void *p, size_t n) { for (size_t i = 0; i < n; ++i) bytes[offset + i] = ((const uint8_t *)p)[i]; return n; }
+    IOReturn prepare() {
+        if (prepareResult != kIOReturnSuccess) return prepareResult;
+        ++wireCount; ++prepares; return kIOReturnSuccess;
+    }
+    IOReturn complete() { assert(wireCount > 0); --wireCount; ++completes; return kIOReturnSuccess; }
+    size_t writeBytes(size_t offset, const void *p, size_t n) {
+        assert(wireCount > 0);
+        size_t take = n < maxWrite ? n : maxWrite;
+        for (size_t i = 0; i < take; ++i) bytes[offset + i] = ((const uint8_t *)p)[i];
+        return take;
+    }
 };
 struct IOExternalMethodArguments {
     const uint64_t *scalarInput; uint32_t scalarInputCount; uint64_t *scalarOutput; uint32_t scalarOutputCount;
@@ -179,8 +195,9 @@ static std::string hex(const uint8_t *p, size_t n) {
 #include "NativeKeyStoreEvents.cpp"
 #include "NativeKeyStoreIdentityFile.h"
 
-// The decoder libaks uses (_der_dict_iterate/_der_get_number): SET { SEQUENCE { UTF8String key, INTEGER } ... }.
-static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out) {
+// The decoder libaks uses (_der_dict_iterate/_der_get_number): SET { SEQUENCE { UTF8String key, INTEGER|OCTET } ... }.
+static bool decode_any(const uint8_t *p, size_t n, std::map<std::string, int64_t> &ints,
+                       std::map<std::string, std::string> *octets = nullptr) {
     size_t i = 0;
     auto len = [&](size_t &l) { if (i >= n) return false; uint8_t b = p[i++]; if (b < 0x80) { l = b; return true; }
         if (b != 0x81 || i >= n) return false; l = p[i++]; return true; };
@@ -193,12 +210,24 @@ static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &o
         if (p[i++] != 0x0c) return false;
         size_t kl; if (!len(kl) || i + kl > end) return false;
         std::string key((const char *)p + i, kl); i += kl;
-        if (p[i++] != 0x02) return false;
-        size_t il; if (!len(il) || i + il != end || il == 0 || il > 8) return false;
-        int64_t v = (int8_t)p[i]; for (size_t k = 1; k < il; ++k) v = (v << 8) | p[i + k];
-        i = end; out[key] = v;
+        if (i >= end) return false;
+        uint8_t tag = p[i++];
+        size_t vl; if (!len(vl) || i + vl != end) return false;
+        if (tag == 0x02) {
+            if (vl == 0 || vl > 8) return false;
+            int64_t v = (int8_t)p[i]; for (size_t k = 1; k < vl; ++k) v = (v << 8) | p[i + k];
+            ints[key] = v;
+        } else if (tag == 0x04 && octets) {
+            (*octets)[key] = hex(p + i, vl);
+        } else {
+            return false;
+        }
+        i = end;
     }
     return true;
+}
+static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out) {
+    return decode_any(p, n, out, nullptr);
 }
 
 // Host DER test builders for selector 43 requests.
@@ -496,9 +525,16 @@ int main() {
     for (uint32_t want : {0u, 3u}) {
         g_lockState = want;
         for (uint32_t sel : {17u, 35u}) {
-            // Device/system handles (-3, -2, -1, 0, 1) answer with the DER device state.
-            for (int32_t handle : {-3, -2, -1, 0, 1}) {
-                uint64_t bagIn[1] = {static_cast<uint64_t>(static_cast<int64_t>(handle))};
+            // Device/system handles (-6 systemKeychain, -3..1; both 64-bit sign-extended and 32-bit zero-extended for -6) answer with the DER device state.
+            for (uint64_t devBagIn : {
+                     static_cast<uint64_t>(static_cast<int64_t>(-6)),
+                     static_cast<uint64_t>(static_cast<uint32_t>(-6)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-3)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-2)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-1)),
+                     static_cast<uint64_t>(static_cast<int64_t>(0)),
+                     static_cast<uint64_t>(static_cast<int64_t>(1))}) {
+                uint64_t bagIn[1] = {devBagIn};
                 IOExternalMethodArguments s{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
                 assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
                 std::map<std::string, int64_t> state;
@@ -507,9 +543,11 @@ int main() {
                 assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 1 &&
                        g_lastDetail.scalarIn0 == bagIn[0] && g_lastDetail.result == kIOReturnSuccess);
             }
-            // Per-user bag handles (< -3, both 64-bit sign-extended and 32-bit zero-extended) return kIOReturnNotFound on macOS.
+            // Per-user/non-existent bag handles (< -3 except -6, both 64-bit sign-extended and 32-bit zero-extended) return kIOReturnNotFound on macOS.
             for (uint64_t userBag : {
                      static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-5)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-7)),
                      static_cast<uint64_t>(static_cast<int64_t>(-501)),
                      static_cast<uint64_t>(static_cast<uint32_t>(-501)),
                      static_cast<uint64_t>(static_cast<int64_t>(INT32_MIN)),
@@ -539,15 +577,17 @@ int main() {
             assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 0 &&
                    g_lastDetail.scalarIn0 == 0 && g_lastDetail.result == kIOReturnBadArgument);
 
-            // Large outputs come through a descriptor.
+            // Large outputs come through an unprepared IOGeneralMemoryDescriptor that must be prepared/completed.
             IOMemoryDescriptor descriptor;
             IOExternalMethodArguments d{in, 1, nullptr, 0, nullptr, 0, &descriptor, 0};
             assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
+            assert(descriptor.prepares == 1 && descriptor.completes == 1 && descriptor.wireCount == 0);
             std::map<std::string, int64_t> viaDescriptor;
             assert(decode(descriptor.bytes, d.structureOutputDescriptorSize, viaDescriptor) && viaDescriptor["sls"] == want);
             IOMemoryDescriptor tiny; tiny.length = 10;
             IOExternalMethodArguments td{in, 1, nullptr, 0, nullptr, 0, &tiny, 0};
             assert(client->externalMethod(sel, &td) == kIOReturnNoSpace);
+            assert(tiny.prepares == 0 && tiny.completes == 0 && tiny.wireCount == 0);
             IOExternalMethodArguments none{nullptr, 0, nullptr, 0, buffer, sizeof buffer};
             assert(client->externalMethod(sel, &none) == kIOReturnSuccess);
             IOExternalMethodArguments small{in, 1, nullptr, 0, buffer, 10};
@@ -625,6 +665,18 @@ int main() {
         for (unsigned i = 0; i < sizeof key; ++i) key[i] = (uint8_t)i;
         IOExternalMethodArguments w{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
         assert(client->externalMethod(10, &w) == (IOReturn)0xe00002bc);
+        // aks_get_configuration (selector 31) still answers integer config (including gp=0) even without identity.
+        {
+            uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+            IOExternalMethodArguments cfg{devBag, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(31, &cfg) == kIOReturnSuccess && cfg.structureOutputSize == 73);
+            std::map<std::string, int64_t> ints;
+            std::map<std::string, std::string> octs;
+            assert(decode_any(buffer, cfg.structureOutputSize, ints, &octs));
+            assert(ints.size() == 7 && octs.empty());
+            assert(ints["gp"] == 0 && ints["cpg"] == 0 && ints["etp"] == 172800 && ints["epp"] == 604800 &&
+                   ints["mua"] == 10 && ints["cf"] == 1 && ints["bd"] == 5);
+        }
         g_haveIdentity = true;
         // The blob matches the independently computed format and the class comes back unchanged.
         w = IOExternalMethodArguments{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
@@ -688,6 +740,42 @@ int main() {
         assert(client->externalMethod(40, &gen501) == kIOReturnSuccess && genOut[0] == 0);
         IOExternalMethodArguments wrap501{user501, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
         assert(client->externalMethod(10, &wrap501) == kIOReturnSuccess && hex(blob, 48) == EXPECTED_BLOB);
+        // aks_get_configuration (selector 31) with identity: exact 127-byte macOS DER SET (7 ints + guuid + uuuid).
+        {
+            uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+            IOExternalMethodArguments cfg{devBag, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(31, &cfg) == kIOReturnSuccess && cfg.structureOutputSize == 127);
+            std::map<std::string, int64_t> ints;
+            std::map<std::string, std::string> octs;
+            assert(decode_any(buffer, cfg.structureOutputSize, ints, &octs));
+            assert(ints.size() == 7 && octs.size() == 2);
+            assert(ints["gp"] == 0 && ints["cpg"] == 0 && ints["etp"] == 172800 && ints["epp"] == 604800 &&
+                   ints["mua"] == 10 && ints["cf"] == 1 && ints["bd"] == 5);
+            assert(octs["guuid"] == EXPECTED_GUUID && octs["uuuid"] == EXPECTED_UUID);
+            // Large output descriptor path (libaks passes 0x8000-byte outBuf -> unprepared IOKit IOMemoryDescriptor).
+            IOMemoryDescriptor desc;
+            IOExternalMethodArguments cfgD{devBag, 1, nullptr, 0, nullptr, 0, &desc, 0};
+            assert(client->externalMethod(31, &cfgD) == kIOReturnSuccess && cfgD.structureOutputDescriptorSize == 127);
+            assert(desc.prepares == 1 && desc.completes == 1 && desc.wireCount == 0);
+            // Descriptor prepare() failure and short writeBytes() must fail cleanly without leaking a wire.
+            IOMemoryDescriptor prepFail; prepFail.prepareResult = kIOReturnVMError;
+            IOExternalMethodArguments cfgPF{devBag, 1, nullptr, 0, nullptr, 0, &prepFail, 0};
+            assert(client->externalMethod(31, &cfgPF) == kIOReturnVMError);
+            assert(prepFail.prepares == 0 && prepFail.completes == 0 && prepFail.wireCount == 0);
+            IOMemoryDescriptor shortWr; shortWr.maxWrite = 16;
+            IOExternalMethodArguments cfgSW{devBag, 1, nullptr, 0, nullptr, 0, &shortWr, 0};
+            assert(client->externalMethod(31, &cfgSW) == kIOReturnVMError);
+            assert(shortWr.prepares == 1 && shortWr.completes == 1 && shortWr.wireCount == 0);
+            // Per-user bag returns kIOReturnNotFound on macOS; bad args / small buffer rejected cleanly.
+            IOExternalMethodArguments cfg501{user501, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(31, &cfg501) == (IOReturn)0xe00002f0);
+            IOExternalMethodArguments cfgNull{nullptr, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(31, &cfgNull) == kIOReturnBadArgument);
+            IOExternalMethodArguments cfgBadOut{devBag, 1, outScalar, 1, buffer, sizeof buffer};
+            assert(client->externalMethod(31, &cfgBadOut) == kIOReturnBadArgument);
+            IOExternalMethodArguments cfgSmall{devBag, 1, nullptr, 0, buffer, 32};
+            assert(client->externalMethod(31, &cfgSmall) == kIOReturnNoSpace);
+        }
     }
     testSelector43(client);
     testIdentityFileSafeguard();
@@ -706,7 +794,7 @@ int main() {
         assert(!propertyFailure.publications && propertyFailure.stops == 1);
     }
 }
-''').replace('EXPECTED_BLOB', '"' + expected_blob + '"').replace('EXPECTED_UUID', '"' + expected_uuid + '"'))
+''').replace('EXPECTED_BLOB', '"' + expected_blob + '"').replace('EXPECTED_UUID', '"' + expected_uuid + '"').replace('EXPECTED_GUUID', '"' + expected_guuid + '"'))
 
     # Minimal-callback check: verifies weak_import absence on both macOS (default NotFound / sel 43 off)
     # and iPadOS/iOS (default Success / sel 43 on).
@@ -723,10 +811,13 @@ int main() {
     assert(device->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client);
     uint8_t buffer[256];
     uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+    uint64_t sysKeychainBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-6))};
     uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
-    for (uint32_t sel : {17u, 35u}) {
+    for (uint32_t sel : {17u, 31u, 35u}) {
         IOExternalMethodArguments d{devBag, 1, nullptr, 0, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
+        IOExternalMethodArguments sk{sysKeychainBag, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(sel, &sk) == kIOReturnSuccess);
         IOExternalMethodArguments u{userBag, 1, nullptr, 0, buffer, sizeof buffer};
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         assert(client->externalMethod(sel, &u) == (IOReturn)0xe00002f0);
@@ -760,7 +851,7 @@ int main() {
 #else
     assert(client->externalMethod(43, &rkArgs) == kIOReturnSuccess && rkArgs.structureOutputSize > 20);
 #endif
-    assert(g_calls == 7 && g_detailCalls == 0);
+    assert(g_calls == 12 && g_detailCalls == 0);
     assert(client->clientClose() == kIOReturnSuccess);
     client->release();
     delete device;

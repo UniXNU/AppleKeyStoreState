@@ -910,6 +910,22 @@ public:
                aks_crypto::loadLe32(blob) == kWrapMagic && blob[4] == kWrapVersion;
     }
 
+    // Serializes the active 4 KiB slot image (no plaintext keys exposed) for aks_save_bag.
+    bool exportActiveSlot(uint8_t out[kSlotSize]) const {
+        if (!out || !initialized_ || corrupted_) return false;
+        slot_.encode(out);
+        return true;
+    }
+
+    // Validates a serialized 4 KiB slot image (magic, version, SHA-256) for aks_load_bag.
+    static bool validateSlotBlob(const uint8_t *blob, size_t blobLen) {
+        if (!blob || blobLen != kSlotSize) return false;
+        SlotImage img;
+        const bool ok = img.decode(blob);
+        img.clear();
+        return ok;
+    }
+
 private:
     void recordFailureLocked(const KeybagCallbacks &cb) {
         ++failedAttempts_;

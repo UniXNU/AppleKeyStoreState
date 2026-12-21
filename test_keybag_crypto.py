@@ -655,15 +655,78 @@ int main() {
     assert(c->externalMethod(42, &vpNew) == kIOReturnSuccess);
     assert(c->externalMethod(42, &vpOk) == (IOReturn)0xe00002ce);
 
-    // Ownership enrollment flips sel=84 (sub-op 17) to success + DER 04 01 01; unknown sub-op unsupported.
-    uint8_t ownerTag[32] = {0xaa, 0xbb, 0xcc};
-    assert(native_aks_enroll_ownership_kernel(ownerTag) == 0);
+    // Ownership enrollment via sel=84 (sub_op=16) flips sub_op=17 to success + DER 04 01 01; unknown sub-op unsupported.
+    uint8_t fvGrantInBuf[8] = {0x30, 0x06, 0x04, 0x04, 1, 2, 3, 4};
+    uint64_t fvGrantIn[4] = {16, 0, reinterpret_cast<uintptr_t>(fvGrantInBuf), sizeof fvGrantInBuf};
+    fv.structureOutputSize = sizeof fvDer;
+    IOExternalMethodArguments fvGrant{fvGrantIn, 4, nullptr, 0, fvDer, sizeof fvDer};
+    assert(c->externalMethod(84, &fvGrant) == kIOReturnSuccess);
+    assert(fvGrant.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x01);
     fv.structureOutputSize = sizeof fvDer;
     assert(c->externalMethod(84, &fv) == kIOReturnSuccess);
     assert(fv.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x01);
+    uint64_t fvDelIn[4] = {11, 0, 0, 0};
+    IOExternalMethodArguments fvDel{fvDelIn, 4, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(84, &fvDel) == kIOReturnSuccess);
     uint64_t fvBadIn[4] = {18, 0, 0, 0};
     IOExternalMethodArguments fvBad{fvBadIn, 4, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(84, &fvBad) == (IOReturn)0xe00002c7);
+
+    // sel=3 (aks_save_bag) & sel=6 (aks_load_bag) round-trip + corrupt rejection.
+    uint8_t savedBag[4096] = {};
+    IOExternalMethodArguments sb{devBag, 1, nullptr, 0, savedBag, sizeof savedBag};
+    assert(c->externalMethod(3, &sb) == kIOReturnSuccess && sb.structureOutputSize == 4096);
+    uint64_t lbOut[1] = {99};
+    IOExternalMethodArguments lb{nullptr, 0, lbOut, 1, nullptr, 0, nullptr, 0, savedBag, sizeof savedBag};
+    assert(c->externalMethod(6, &lb) == kIOReturnSuccess && lbOut[0] == 0);
+    savedBag[100] ^= 0x55;
+    IOExternalMethodArguments lbBad{nullptr, 0, lbOut, 1, nullptr, 0, nullptr, 0, savedBag, sizeof savedBag};
+    assert(c->externalMethod(6, &lbBad) == (IOReturn)0xe00002e2);
+
+    // sel=34 (aks_stash_create) reports 1 when unlocked, 0 when locked via sel=84 sub_op=25.
+    uint64_t stIn[2] = {0, 0}, stOut[1] = {99};
+    IOExternalMethodArguments st{stIn, 2, stOut, 1, nullptr, 0};
+    assert(c->externalMethod(34, &st) == kIOReturnSuccess && stOut[0] == 1);
+    uint64_t fvLockIn[4] = {25, 0, 0, 0};
+    IOExternalMethodArguments fvLock{fvLockIn, 4, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(84, &fvLock) == kIOReturnSuccess);
+    assert(c->externalMethod(34, &st) == kIOReturnSuccess && stOut[0] == 0);
+    // Unlock again for subsequent checks.
+    IOExternalMethodArguments ulNew{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw2, sizeof pw2 - 1};
+    assert(c->externalMethod(9, &ulNew) == kIOReturnSuccess);
+
+    // sel=76 (aks_fv_new_verifier) & sel=78 (aks_fv_get_size).
+    uint8_t verDer[128] = {};
+    uint64_t verIn[3] = {0, 0, 0};
+    IOExternalMethodArguments verArgs{verIn, 3, nullptr, 0, verDer, sizeof verDer};
+    assert(c->externalMethod(76, &verArgs) == kIOReturnSuccess);
+    assert(verArgs.structureOutputSize == 70 && verDer[0] == 0x04 && verDer[1] == 68);
+    uint64_t vsIn[1] = {0}, vsOut[1] = {0};
+    IOExternalMethodArguments vsArgs{vsIn, 1, vsOut, 1, nullptr, 0};
+    assert(c->externalMethod(78, &vsArgs) == kIOReturnSuccess && vsOut[0] == 68);
+
+    // sel=88, 94, 107.
+    IOExternalMethodArguments emptyArgs{nullptr, 0, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(88, &emptyArgs) == kIOReturnSuccess);
+    assert(c->externalMethod(94, &emptyArgs) == kIOReturnSuccess);
+    uint64_t seOut[1] = {99};
+    IOExternalMethodArguments seArgs{nullptr, 0, seOut, 1, nullptr, 0};
+    assert(c->externalMethod(107, &seArgs) == kIOReturnSuccess && seOut[0] == 0);
+
+    // sel=139 & sel=142 (_aks_get_internal_state) emit full DER SET containing uuuid, slpu, slma.
+    uint8_t ist[384] = {};
+    IOExternalMethodArguments istArgs{devBag, 1, nullptr, 0, ist, sizeof ist};
+    assert(c->externalMethod(142, &istArgs) == kIOReturnSuccess && istArgs.structureOutputSize > 100 && ist[0] == 0x31);
+    auto hasKey = [&](const char *k) {
+        size_t kl = strlen(k);
+        for (size_t i = 0; i + kl <= istArgs.structureOutputSize; ++i) {
+            if (memcmp(ist + i, k, kl) == 0) return true;
+        }
+        return false;
+    };
+    assert(hasKey("ss") && hasKey("sls") && hasKey("sfa") && hasKey("sb") && hasKey("uuuid") && hasKey("slpu") && hasKey("slma"));
+    IOExternalMethodArguments memArgs{devBag, 1, nullptr, 0, ist, sizeof ist};
+    assert(c->externalMethod(139, &memArgs) == kIOReturnSuccess && memArgs.structureOutputSize == istArgs.structureOutputSize);
 
     // sel=7 reports unlocked-since-boot (4).
     uint64_t lsOut[1] = {0};
@@ -682,7 +745,7 @@ int main() {
     assert(c->clientClose() == kIOReturnSuccess);
     c->release();
     delete dev;
-    puts("PASS: NativeKeyStoreEvents keybag integration (legacy fallback, UXKW, sel 7/8/9/15/42/84, ownership, remove)");
+    puts("PASS: NativeKeyStoreEvents keybag integration (legacy, UXKW, sel 3/6/7/8/9/15/34/42/76/78/84/88/94/107/139/142)");
     return 0;
 }
 ''')

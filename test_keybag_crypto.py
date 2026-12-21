@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Host verification for AppleKeyStoreState crypto, keybag, file safeguards, and passcode policy."""
+from pathlib import Path
+import hashlib
+import hmac
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+
+
+def write_iokit_stubs(work: Path) -> None:
+    (work / "IOKit").mkdir(exist_ok=True)
+    (work / "IOKit/IOService.h").write_text(r'''
+#pragma once
+#include <cstdint>
+#include <cstddef>
+using UInt32 = uint32_t;
+using task_t = void *;
+using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOReturn kIOReturnNotReady = -7;
+constexpr IOReturn kIOReturnBadArgument = -8;
+constexpr IOReturn kIOReturnNoSpace = -9;
+constexpr IOReturn kIOReturnNoMemory = -10;
+constexpr IOReturn kIOReturnError = -11;
+constexpr IOReturn kIOReturnVMError = -12;
+class OSDictionary {};
+class OSObject { public: virtual ~OSObject() = default; void release() { delete this; } };
+class IOMemoryDescriptor {
+public:
+    uint8_t bytes[4096]; size_t length = 4096;
+    size_t getLength() const { return length; }
+    IOReturn prepare() { return kIOReturnSuccess; }
+    IOReturn complete() { return kIOReturnSuccess; }
+    size_t writeBytes(size_t offset, const void *p, size_t n) {
+        for (size_t i = 0; i < n; ++i) bytes[offset + i] = static_cast<const uint8_t *>(p)[i];
+        return n;
+    }
+};
+class IOService : public OSObject {
+public:
+    virtual bool start(IOService *) { return true; }
+    virtual void stop(IOService *) {}
+    void setName(const char *) {}
+    bool setProperty(const char *, bool) { return true; }
+    void registerService() {}
+    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, class IOUserClient **) { return kIOReturnError; }
+    virtual IOReturn newUserClient(task_t, void *, UInt32, class IOUserClient **) { return kIOReturnError; }
+};
+#define OSDeclareDefaultStructors(c) public: virtual ~c() override = default;
+#define OSDefineMetaClassAndStructors(c, b)
+''')
+    (work / "IOKit/IOUserClient.h").write_text(r'''
+#pragma once
+#include "IOService.h"
+struct IOExternalMethodDispatch {};
+struct IOExternalMethodArguments {
+    uint64_t *scalarInput = nullptr; uint32_t scalarInputCount = 0;
+    uint64_t *scalarOutput = nullptr; uint32_t scalarOutputCount = 0;
+    void *structureOutput = nullptr; uint32_t structureOutputSize = 0;
+    IOMemoryDescriptor *structureOutputDescriptor = nullptr; uint32_t structureOutputDescriptorSize = 0;
+    const void *structureInput = nullptr; uint32_t structureInputSize = 0;
+};
+class IOUserClient : public IOService {
+public:
+    bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
+    bool attach(IOService *) { return true; }
+    void detach(IOService *) {}
+    void terminate() {}
+    virtual IOReturn clientClose() { return kIOReturnSuccess; }
+    virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch * = nullptr,
+                                    OSObject * = nullptr, void * = nullptr) { return kIOReturnError; }
+};
+''')
+
+
+def expected_pbkdf2_hex(pw: bytes, salt: bytes, iters: int, dklen: int = 32) -> str:
+    return hashlib.pbkdf2_hmac("sha256", pw, salt, iters, dklen=dklen).hex()
+
+
+def expected_blake2b_hex(msg: bytes, digest_size: int = 64) -> str:
+    return hashlib.blake2b(msg, digest_size=digest_size).hexdigest()
+
+
+def expected_hmac_hex(key: bytes, msg: bytes) -> str:
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def main() -> None:
+    pbkdf2_vec = expected_pbkdf2_hex(b"passwordPASSWORDpassword", b"saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 32)
+    b2b_empty = expected_blake2b_hex(b"", 64)
+    b2b_abc = expected_blake2b_hex(b"abc", 64)
+    hmac_vec = expected_hmac_hex(b"Jefe", b"what do ya want for nothing?")
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        write_iokit_stubs(work)
+
+        (work / "test_vectors_and_engine.cpp").write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include "NativeKeyStoreCrypto.h"
+#include "NativeKeyStoreKeybag.h"
+#include "NativeKeyStoreKeybagFile.h"
+#include "NativeKeyStorePasscodePolicy.h"
+
+namespace crypto = unixnu::aks_crypto;
+namespace kb = unixnu::aks_keybag;
+namespace kbf = unixnu::aks_keybag_file;
+namespace pol = unixnu::aks_policy;
+
+static std::string toHex(const uint8_t *p, size_t n) {
+    static const char d[] = "0123456789abcdef";
+    std::string s;
+    s.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) {
+        s.push_back(d[p[i] >> 4]);
+        s.push_back(d[p[i] & 0xf]);
+    }
+    return s;
+}
+
+static std::vector<uint8_t> fromHex(const char *hex) {
+    auto nib = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+        assert(false);
+        return 0;
+    };
+    std::vector<uint8_t> out;
+    size_t len = strlen(hex);
+    assert((len % 2) == 0);
+    for (size_t i = 0; i < len; i += 2) {
+        out.push_back(static_cast<uint8_t>((nib(hex[i]) << 4) | nib(hex[i + 1])));
+    }
+    return out;
+}
+
+static void testCryptoVectors() {
+    // SHA-256 ("abc")
+    uint8_t dig[32];
+    crypto::sha256(reinterpret_cast<const uint8_t *>("abc"), 3, dig);
+    assert(toHex(dig, 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // HMAC-SHA-256 RFC 4231 test case 2
+    crypto::hmacSha256(reinterpret_cast<const uint8_t *>("Jefe"), 4,
+                       reinterpret_cast<const uint8_t *>("what do ya want for nothing?"), 28, dig);
+    assert(toHex(dig, 32) == "EXPECTED_HMAC");
+
+    // PBKDF2-HMAC-SHA-256 (4096 iterations)
+    assert(crypto::pbkdf2HmacSha256(
+        reinterpret_cast<const uint8_t *>("passwordPASSWORDpassword"), 24,
+        reinterpret_cast<const uint8_t *>("saltSALTsaltSALTsaltSALTsaltSALTsalt"), 36,
+        4096, dig, 32));
+    assert(toHex(dig, 32) == "EXPECTED_PBKDF2");
+
+    // FIPS 197 Appendix C.3 AES-256
+    auto aesKey = fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    auto aesPt  = fromHex("00112233445566778899aabbccddeeff");
+    auto aesExp = fromHex("8ea2b7ca516745bfeafc49904b496089");
+    uint8_t aesCt[16], aesDec[16];
+    crypto::Aes256 aes(aesKey.data());
+    aes.encryptBlock(aesPt.data(), aesCt);
+    assert(memcmp(aesCt, aesExp.data(), 16) == 0);
+    aes.decryptBlock(aesCt, aesDec);
+    assert(memcmp(aesDec, aesPt.data(), 16) == 0);
+
+    // RFC 3394 Section 4.6 (256-bit KEK, 256-bit key)
+    auto kek = fromHex("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F");
+    auto kwPt = fromHex("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F");
+    auto kwExp = fromHex("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21");
+    uint8_t kwOut[40], kwDec[32];
+    assert(crypto::aes256KeyWrap(kek.data(), kwPt.data(), 32, kwOut));
+    assert(memcmp(kwOut, kwExp.data(), 40) == 0);
+    assert(crypto::aes256KeyUnwrap(kek.data(), kwOut, 40, kwDec));
+    assert(memcmp(kwDec, kwPt.data(), 32) == 0);
+    // Tampered wrap must fail and wipe output.
+    kwOut[10] ^= 0x01;
+    memset(kwDec, 0xaa, sizeof kwDec);
+    assert(!crypto::aes256KeyUnwrap(kek.data(), kwOut, 40, kwDec));
+    for (uint8_t b : kwDec) assert(b == 0);
+
+    // BLAKE2b-512 (RFC 7693)
+    uint8_t b2[64];
+    crypto::blake2b(nullptr, 0, b2, 64);
+    assert(toHex(b2, 64) == "EXPECTED_B2B_EMPTY");
+    crypto::blake2b(reinterpret_cast<const uint8_t *>("abc"), 3, b2, 64);
+    assert(toHex(b2, 64) == "EXPECTED_B2B_ABC");
+
+    // Single-lane (p=1) Argon2id v1.3 cross-checked against OpenSSL 4.1.0 (t=3, m=32 KiB, out=32 B)
+    // Note: RFC 9106 Section 5.3 uses p=4 (tag 0d640df5...); this engine targets single-lane p=1.
+    uint8_t a2Pw[32], a2Salt[16], a2Sec[8], a2Ad[12], a2Out[32];
+    memset(a2Pw, 0x01, sizeof a2Pw);
+    memset(a2Salt, 0x02, sizeof a2Salt);
+    memset(a2Sec, 0x03, sizeof a2Sec);
+    memset(a2Ad, 0x04, sizeof a2Ad);
+    size_t scratchSz = crypto::argon2idScratchBytes(32);
+    std::vector<uint8_t> scratch(scratchSz);
+    assert(crypto::argon2id(a2Pw, sizeof a2Pw, a2Salt, sizeof a2Salt,
+                            3, 32, scratch.data(), scratch.size(),
+                            a2Out, sizeof a2Out,
+                            a2Sec, sizeof a2Sec, a2Ad, sizeof a2Ad));
+    assert(toHex(a2Out, 32) == "3c944a05c2fc9c7e9432e506c83e0a5e950a872e8d1e378ac99a8e4de6bbaba5");
+}
+
+struct MockEnv {
+    uint8_t slots[2][kb::kSlotSize] = {};
+    uint64_t now = 1000;
+    uint64_t rngCounter = 1;
+    bool failWrites = false;
+    uint32_t writes = 0;
+    uint8_t devId[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+};
+
+static bool mockRng(void *ctx, uint8_t *dst, size_t len) {
+    auto *e = static_cast<MockEnv *>(ctx);
+    for (size_t off = 0; off < len; off += 32) {
+        uint8_t in[16];
+        crypto::storeLe64(in, ++e->rngCounter);
+        crypto::storeLe64(in + 8, e->now);
+        uint8_t d[32];
+        crypto::sha256(in, sizeof in, d);
+        size_t take = (len - off < 32) ? (len - off) : 32;
+        memcpy(dst + off, d, take);
+    }
+    return true;
+}
+static bool mockDevKey(void *ctx, uint8_t out[32]) {
+    auto *e = static_cast<MockEnv *>(ctx);
+    crypto::sha256(e->devId, sizeof e->devId, out);
+    return true;
+}
+static uint64_t mockNow(void *ctx) { return static_cast<MockEnv *>(ctx)->now; }
+static void *mockAlloc(void *, size_t n) { return calloc(1, n); }
+static void mockFree(void *, void *p, size_t n) {
+    crypto::wipeMemory(p, n);
+    free(p);
+}
+static bool mockWrite(void *ctx, uint32_t idx, const uint8_t data[kb::kSlotSize]) {
+    auto *e = static_cast<MockEnv *>(ctx);
+    if (e->failWrites || idx > 1) return false;
+    memcpy(e->slots[idx], data, kb::kSlotSize);
+    ++e->writes;
+    return true;
+}
+
+static kb::KeybagCallbacks makeCb(MockEnv &e) {
+    kb::KeybagCallbacks cb;
+    cb.ctx = &e;
+    cb.randomBytes = mockRng;
+    cb.deviceKey = mockDevKey;
+    cb.nowSeconds = mockNow;
+    cb.allocScratch = mockAlloc;
+    cb.freeScratch = mockFree;
+    cb.writeSlot = mockWrite;
+    return cb;
+}
+
+static void testKeybagLifecycle() {
+    MockEnv env;
+    auto cb = makeCb(env);
+    kb::KeybagEngine engine;
+
+    // 1. Fresh empty slots -> passwordless (sls=3, ss=6)
+    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    assert(!engine.hasPasscode() && !engine.isLocked());
+    assert(engine.lockState() == kb::kLockDisabled);
+    assert(engine.stateFlags() == (kb::kStateNoPasscode | kb::kStateUnlockedSinceBoot));
+
+    // 2. Initialize passwordless keybag -> wrap/unwrap A/B/C/D work, Class P returns NotFound
+    assert(engine.initPasswordless(cb) == kb::kStatusSuccess);
+    const uint8_t sampleKey[32] = {0x11, 0x22, 0x33, 0x44, 0x55};
+    uint8_t blobA[kb::kWrapMaxBlobBytes], blobC[kb::kWrapMaxBlobBytes], blobP[kb::kWrapMaxBlobBytes];
+    uint8_t plainOut[kb::kWrapMaxPlainBytes];
+    size_t lenA = 0, lenC = 0, lenP = 0, pLen = 0;
+
+    assert(engine.wrapKey(kb::kKeyClassA, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassC, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof sampleKey, blobP, sizeof blobP, lenP) == kb::kStatusNotFound);
+
+    // 3. Enable passcode with Argon2id (small 32 KiB x 2 passes for fast unit test)
+    const uint8_t pw1[] = "s3cr3t-pass";
+    uint8_t salt1[kb::kSaltBytes];
+    mockRng(&env, salt1, sizeof salt1);
+    kb::KdfParams a2Params{kb::kKdfArgon2id, 2, 32, 0};
+    kb::PreparedKey prep1;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw1, sizeof pw1 - 1, salt1, a2Params, prep1));
+    assert(engine.commitPasscodeChange(nullptr, prep1, cb) == kb::kStatusSuccess);
+    assert(engine.hasPasscode() && !engine.isLocked() && engine.lockState() == kb::kLockUnlocked);
+    assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof sampleKey, blobP, sizeof blobP, lenP) == kb::kStatusSuccess);
+
+    // 4. Lock -> A, B, P blocked (0xe00002e2), C and D still readable
+    assert(engine.lock() == kb::kStatusSuccess);
+    assert(engine.isLocked() && engine.lockState() == kb::kLockLocked);
+    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+    assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+    assert(engine.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(pLen == sizeof sampleKey && memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+
+    // 5. Wrong passcode escalation & backoff; bag wrap/unwrap NEVER returns 0xe007c008
+    const uint8_t badPw[] = "wrong!";
+    kb::PreparedKey badPrep;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, badPw, sizeof badPw - 1, engine.activeSalt(),
+                                               engine.activeKdfParams(), badPrep));
+    for (uint32_t i = 1; i <= 4; ++i) {
+        assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusWrongPasscode);
+        assert(engine.blockedRemainingSec(cb) == 0);
+    }
+    assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
+    assert(engine.blockedRemainingSec(cb) == 60);
+    // While blocked, bag unwrap MUST return 0xe00002e2, NEVER 0xe007c008.
+    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen);
+    assert(unwrapRc == kb::kStatusNotPermitted && unwrapRc != kb::kStatusBlocked);
+    assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusBlocked);  // even right passcode blocked during backoff
+
+    // Verify backoff table directly
+    assert(kb::backoffSecondsForFailures(4) == 0);
+    assert(kb::backoffSecondsForFailures(5) == 60);
+    assert(kb::backoffSecondsForFailures(6) == 300);
+    assert(kb::backoffSecondsForFailures(7) == 900);
+    assert(kb::backoffSecondsForFailures(8) == 900);
+    assert(kb::backoffSecondsForFailures(9) == 3600);
+
+    // Advance past backoff -> right passcode unlocks & clears failure counter
+    env.now += 61;
+    assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusSuccess);
+    assert(!engine.isLocked() && engine.failedAttempts() == 0);
+    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+    assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+
+    // 6. Two-phase passcode change with write failure rollback
+    const uint8_t pw2[] = "new-pass-42";
+    uint8_t salt2[kb::kSaltBytes];
+    mockRng(&env, salt2, sizeof salt2);
+    kb::KdfParams pbParams{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+    kb::PreparedKey prep2;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw2, sizeof pw2 - 1, salt2, pbParams, prep2));
+    env.failWrites = true;
+    assert(engine.commitPasscodeChange(&prep1, prep2, cb) == kb::kStatusError);
+    env.failWrites = false;
+    // Old passcode still works!
+    assert(engine.verifyWithPrepared(prep1, cb) == kb::kStatusSuccess);
+
+    // Now succeed change -> existing blobs remain decryptable!
+    assert(engine.commitPasscodeChange(&prep1, prep2, cb) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+    assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+
+    // 7. Enrollment of ownership tag + reload from disk with single-slot torn write
+    uint8_t ownerTag[kb::kVerifierBytes] = {0xde, 0xad, 0xbe, 0xef};
+    assert(engine.enrollOwnershipTag(ownerTag, cb) == kb::kStatusSuccess);
+    assert(engine.hasOwnership());
+
+    // Corrupt slot 1 (flip a byte) -> reload must recover slot 0!
+    uint8_t savedSlot0[kb::kSlotSize], savedSlot1[kb::kSlotSize];
+    memcpy(savedSlot0, env.slots[0], kb::kSlotSize);
+    memcpy(savedSlot1, env.slots[1], kb::kSlotSize);
+    env.slots[1][200] ^= 0xff;
+    kb::KeybagEngine reloaded;
+    assert(reloaded.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    assert(reloaded.hasPasscode() && reloaded.isLocked());
+    assert(reloaded.generation() > 0);
+
+    // Dual-slot corruption -> fail closed (0xe00002e2)
+    env.slots[0][200] ^= 0xff;
+    kb::KeybagEngine corrupt;
+    assert(corrupt.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusNotPermitted);
+    assert(corrupt.isCorrupted() && corrupt.isLocked());
+    assert(corrupt.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+
+    // Restore intact slots and test passcode_reset=1 wipe
+    memcpy(env.slots[0], savedSlot0, kb::kSlotSize);
+    memcpy(env.slots[1], savedSlot1, kb::kSlotSize);
+    assert(corrupt.reset(cb) == kb::kStatusSuccess);
+    assert(!corrupt.isCorrupted() && !corrupt.hasPasscode() && corrupt.lockState() == kb::kLockDisabled);
+
+    // Sync policy classification
+    assert(kb::classifySyncError(0) == kb::SyncPolicy::FullOk);
+    assert(kb::classifySyncError(22) == kb::SyncPolicy::FallbackFsync);
+    assert(kb::classifySyncError(25) == kb::SyncPolicy::FallbackFsync);
+    assert(kb::classifySyncError(45) == kb::SyncPolicy::FallbackFsync);
+    assert(kb::classifySyncError(5) == kb::SyncPolicy::Error);
+
+    // Keybag file attribute safeguard
+    kbf::FileAttrs a{true, true, true, true, true, true, 0, 0100600, 1, kb::kDualSlotBytes};
+    assert(kbf::validateKeybagAttrs(a, false) == 0);
+    a.mode = 0100644;
+    assert(kbf::validateKeybagAttrs(a, false) == 80);
+    a.mode = 0100600;
+    a.onExpectedDevice = false;
+    assert(kbf::validateKeybagAttrs(a, false) == 18);
+    a.onExpectedDevice = true;
+    a.size = 0;
+    assert(kbf::validateKeybagAttrs(a, false) == 96);
+    assert(kbf::validateKeybagAttrs(a, true) == 0);
+
+    // 8. PasscodePolicyEngine wired to real KeybagEngine verifier
+    assert(engine.unlockWithPrepared(prep2, cb) == kb::kStatusSuccess);
+    pol::PasscodePolicyEngine policy;
+    struct PolCtx {
+        MockEnv *env;
+        kb::KeybagEngine *kb;
+        kb::KeybagCallbacks cb;
+    } pctx{&env, &engine, cb};
+    pol::PolicyCallbacks pcb;
+    pcb.ctx = &pctx;
+    pcb.randomBytes = [](void *c, uint8_t *dst, size_t len) {
+        return mockRng(static_cast<PolCtx *>(c)->env, dst, len);
+    };
+    pcb.nowSeconds = [](void *c) { return static_cast<PolCtx *>(c)->env->now; };
+    pcb.hasPasscode = [](void *c) { return static_cast<PolCtx *>(c)->kb->hasPasscode(); };
+    pcb.verifyPasscode = [](void *c, const uint8_t *s, size_t n) -> int32_t {
+        auto *pc = static_cast<PolCtx *>(c);
+        kb::PreparedKey pk;
+        if (!kb::KeybagEngine::derivePasscodeKey(pc->cb, s, n, pc->kb->activeSalt(),
+                                                 pc->kb->activeKdfParams(), pk)) return -1;
+        return pc->kb->verifyWithPrepared(pk, pc->cb);
+    };
+
+    uint8_t h1[pol::kHandleBytes];
+    assert(policy.createContext(pcb, h1, 60) == pol::kErrSuccess);
+    assert(policy.rejectIfHardwareOnly(pol::CommandOp::SepControl) == pol::kErrNotSupported);
+    assert(policy.rejectIfHardwareOnly(pol::CommandOp::KernelControl) == pol::kErrNotSupported);
+    assert(policy.setEnv("biometry.state", pw2, 1) == pol::kErrNotSupported);
+    assert(policy.setEnv("app.mode", pw2, 2) == pol::kErrSuccess);
+    assert(policy.addCredential(h1, 99u, pw2, 3, pcb) == pol::kErrNotSupported);
+    assert(policy.addCredential(h1, pol::kCredPassphraseEntered, badPw, sizeof badPw - 1, pcb) == pol::kErrSuccess);
+    auto rFail = policy.verifyPolicy(h1, pol::RequirementKind::Passcode, pcb);
+    assert(rFail.state == pol::RequirementState::NotSatisfied && rFail.status == pol::kErrAuthFailed);
+    auto rBio = policy.verifyPolicy(h1, pol::RequirementKind::Biometry, pcb);
+    assert(rBio.state == pol::RequirementState::NotSatisfied && rBio.status == pol::kErrNotSupported);
+    assert(policy.addCredential(h1, pol::kCredPassphraseEntered, pw2, sizeof pw2 - 1, pcb) == pol::kErrSuccess);
+    auto rOk = policy.verifyPolicy(h1, pol::RequirementKind::Passcode, pcb);
+    assert(rOk.state == pol::RequirementState::Satisfied && rOk.status == pol::kErrSuccess);
+    // Context expiry wipes secret
+    env.now += 61;
+    assert(!policy.containsCredential(h1, pol::kCredPassphraseEntered, pcb));
+    auto st = policy.stats();
+    assert(st.policiesPassed == 1 && st.policiesFailed == 2 && st.biometryRejected == 2 && st.sepRejected == 3);
+}
+
+int main() {
+    testCryptoVectors();
+    testKeybagLifecycle();
+    puts("PASS: crypto vectors (SHA-256, HMAC, PBKDF2, AES-256 FIPS197, RFC3394, BLAKE2b, Argon2id p=1), dual-slot keybag, and passcode policy");
+    return 0;
+}
+'''.replace("EXPECTED_HMAC", hmac_vec)
+           .replace("EXPECTED_PBKDF2", pbkdf2_vec)
+           .replace("EXPECTED_B2B_EMPTY", b2b_empty)
+           .replace("EXPECTED_B2B_ABC", b2b_abc))
+
+        # Integration test against real NativeKeyStoreEvents.cpp with keybag mode enabled.
+        (work / "callbacks_integration.cpp").write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include "NativeKeyStoreCrypto.h"
+
+static uint8_t gDisk[2][4096];
+static uint64_t gClock = 2000;
+static std::mutex gKbMutex;
+static const uint8_t gId[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+
+extern "C" {
+const uint8_t *test_get_slot(uint32_t idx) { return gDisk[idx]; }
+void native_aks_keybag_lock(void) { gKbMutex.lock(); }
+void native_aks_keybag_unlock(void) { gKbMutex.unlock(); }
+void native_keyevents_open_refused(void) { assert(false); }
+bool native_aks_state_enabled(void) { return true; }
+uint32_t native_aks_lock_state(void) { return 3; }
+int native_aks_keybag_enabled(void) { return 1; }
+int native_aks_passcode_reset(void) { return 0; }
+uint64_t native_aks_keybag_now_seconds(void) { return gClock; }
+bool native_aks_keybag_write_slot(uint32_t idx, const uint8_t data[4096]) {
+    if (idx > 1) return false;
+    memcpy(gDisk[idx], data, 4096);
+    return true;
+}
+void *native_aks_keybag_alloc_scratch(size_t bytes) { return calloc(1, bytes); }
+void native_aks_keybag_free_scratch(void *ptr, size_t bytes) {
+    unixnu::aks_crypto::wipeMemory(ptr, bytes);
+    free(ptr);
+}
+void native_aks_call(uint32_t, int32_t) {}
+void native_aks_opened(void) {}
+size_t native_aks_device_id(uint8_t *out, size_t cap) {
+    if (cap < sizeof gId) return 0;
+    memcpy(out, gId, sizeof gId);
+    return sizeof gId;
+}
+}
+''')
+        (work / "test_integration.cpp").write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "IOKit/IOService.h"
+#include "IOKit/IOUserClient.h"
+#include "NativeKeyStoreEvents.cpp"
+
+extern "C" const uint8_t *test_get_slot(uint32_t idx);
+
+int main() {
+    auto *dev = static_cast<AppleKeyStore *>(native_keyevents_allocate());
+    assert(dev->start(nullptr));
+    IOUserClient *c = nullptr;
+    assert(dev->newUserClient(nullptr, nullptr, 0, nullptr, &c) == kIOReturnSuccess);
+
+    // Load empty dual slots -> fresh passwordless keybag.
+    assert(native_aks_keybag_load_slots(test_get_slot(0), test_get_slot(1)) == 0);
+
+    // Legacy wrap before passcode set (must still unwrap after passcode is set!).
+    uint64_t wIn[2] = {0, 8}, wOut[1] = {0};
+    uint8_t key[32];
+    for (unsigned i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(0x30 + i);
+    uint8_t legacyBlob[256], kbBlob[512], plain[256];
+    IOExternalMethodArguments wLeg{wIn, 2, wOut, 1, legacyBlob, sizeof legacyBlob, nullptr, 0, key, sizeof key};
+    assert(c->externalMethod(10, &wLeg) == kIOReturnSuccess && wLeg.structureOutputSize == 40);
+
+    // sel=84 (aks_fv_owners_exist) reports 0 when no owner enrolled.
+    uint64_t fvIn[1] = {17}, fvOut[1] = {99};
+    IOExternalMethodArguments fv{fvIn, 1, fvOut, 1, nullptr, 0};
+    assert(c->externalMethod(84, &fv) == kIOReturnSuccess && fvOut[0] == 0);
+
+    // Set passcode via PBKDF2 kernel hook -> Class C & A wrap emits 'UXKW'.
+    const uint8_t pw[] = "MacOS-Pass-27";
+    assert(native_aks_set_passcode_kernel(nullptr, 0, pw, sizeof pw - 1, unixnu::aks_keybag::kKdfPbkdf2Sha256) == 0);
+    bool hasPw = false, locked = false; uint32_t fails = 0, blocked = 0;
+    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+    assert(hasPw && !locked && fails == 0 && blocked == 0);
+
+    // Legacy blob still unwraps cleanly!
+    IOExternalMethodArguments uLeg{wIn, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, legacyBlob, wLeg.structureOutputSize};
+    assert(c->externalMethod(11, &uLeg) == kIOReturnSuccess && uLeg.structureOutputSize == 32);
+    assert(memcmp(plain, key, 32) == 0);
+
+    // New wrap uses 'UXKW' envelope.
+    uint64_t wInA[2] = {0, 6};
+    IOExternalMethodArguments wKb{wInA, 2, wOut, 1, kbBlob, sizeof kbBlob, nullptr, 0, key, sizeof key};
+    assert(c->externalMethod(10, &wKb) == kIOReturnSuccess);
+    assert(unixnu::aks_keybag::KeybagEngine::isKeybagBlob(kbBlob, wKb.structureOutputSize));
+
+    // Lock via sel=8 -> unwrap Class A fails (0xe00002e2), empty unlock sel=9 fails (0xe00002e2).
+    uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+    IOExternalMethodArguments lk{devBag, 1, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
+    IOExternalMethodArguments uKbLocked{wInA, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, kbBlob, wKb.structureOutputSize};
+    assert(c->externalMethod(11, &uKbLocked) == (IOReturn)0xe00002e2);
+    IOExternalMethodArguments ulEmpty{devBag, 1, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(9, &ulEmpty) == (IOReturn)0xe00002e2);
+
+    // Unlock via sel=9 with real passcode -> Class A unwraps cleanly!
+    IOExternalMethodArguments ulOk{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw - 1};
+    assert(c->externalMethod(9, &ulOk) == kIOReturnSuccess);
+    IOExternalMethodArguments uKbOk{wInA, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, kbBlob, wKb.structureOutputSize};
+    assert(c->externalMethod(11, &uKbOk) == kIOReturnSuccess && uKbOk.structureOutputSize == 32);
+    assert(memcmp(plain, key, 32) == 0);
+
+    // Verify passcode hook + sel=42 (aks_verify_password).
+    assert(native_aks_verify_passcode_kernel(pw, sizeof pw - 1) == 0);
+    assert(native_aks_verify_passcode_kernel(reinterpret_cast<const uint8_t *>("nope"), 4) == (int32_t)0xe00002ce);
+    IOExternalMethodArguments vpOk{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw - 1};
+    assert(c->externalMethod(42, &vpOk) == kIOReturnSuccess);
+    IOExternalMethodArguments vpBad{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, "nope", 4};
+    assert(c->externalMethod(42, &vpBad) == (IOReturn)0xe00002ce);
+    uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+    IOExternalMethodArguments vpUser{userBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw - 1};
+    assert(c->externalMethod(42, &vpUser) == (IOReturn)0xe00002f0);
+
+    // Ownership enrollment flips sel=84 (sub-op 17) from 0 -> 1; unknown sub-op returns unsupported.
+    uint8_t ownerTag[32] = {0xaa, 0xbb, 0xcc};
+    assert(native_aks_enroll_ownership_kernel(ownerTag) == 0);
+    fvOut[0] = 99;
+    assert(c->externalMethod(84, &fv) == kIOReturnSuccess && fvOut[0] == 1);
+    uint64_t fvBadIn[1] = {18};
+    IOExternalMethodArguments fvBad{fvBadIn, 1, fvOut, 1, nullptr, 0};
+    assert(c->externalMethod(84, &fvBad) == (IOReturn)0xe00002c7);
+
+    // sel=7 reports unlocked-since-boot (4).
+    uint64_t lsOut[1] = {0};
+    IOExternalMethodArguments ls{devBag, 1, lsOut, 1, nullptr, 0};
+    assert(c->externalMethod(7, &ls) == kIOReturnSuccess && lsOut[0] == 4);
+
+    // Remove passcode -> sel=42 returns NotFound and existing Class C 'UXKW' / legacy blobs still unwrap.
+    assert(native_aks_remove_passcode_kernel(pw, sizeof pw - 1) == 0);
+    assert(c->externalMethod(42, &vpOk) == (IOReturn)0xe00002f0);
+    IOExternalMethodArguments uLegAfter{wIn, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, legacyBlob, wLeg.structureOutputSize};
+    assert(c->externalMethod(11, &uLegAfter) == kIOReturnSuccess && uLegAfter.structureOutputSize == 32);
+
+    assert(c->clientClose() == kIOReturnSuccess);
+    c->release();
+    delete dev;
+    puts("PASS: NativeKeyStoreEvents keybag integration (legacy fallback, UXKW, sel 7/8/9/42/84, ownership, remove)");
+    return 0;
+}
+''')
+
+        # 1. Host ASan+UBSan crypto vectors + engine + policy suite
+        flags = ["clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                 "-DNATIVE_AKS_HOST_TEST=1", "-fsanitize=address,undefined",
+                 "-I", str(work), "-I", str(ROOT)]
+        subprocess.run([*flags, str(work / "test_vectors_and_engine.cpp"),
+                        "-o", str(work / "test_vectors_and_engine")], check=True)
+        subprocess.run([str(work / "test_vectors_and_engine")], check=True)
+
+        # 2. Integration test with NativeKeyStoreEvents.cpp
+        weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_soft_screen_lock",
+                      "-Wl,-U,_native_aks_call_detail"]
+        subprocess.run([*flags, "-DXNU_TARGET_OS_OSX=1", *weak_flags,
+                        str(work / "test_integration.cpp"),
+                        str(work / "callbacks_integration.cpp"),
+                        "-o", str(work / "test_integration")], check=True)
+        subprocess.run([str(work / "test_integration")], check=True)
+
+        # 3. 8-thread TSan stress test on pure-integer crypto primitives
+        (work / "test_tsan.cpp").write_text(r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+#include "NativeKeyStoreCrypto.h"
+
+namespace crypto = unixnu::aks_crypto;
+
+int main() {
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([t]() {
+            uint8_t kek[32], pt[32], wrapped[40], out[32], tag[32];
+            memset(kek, 0x10 + t, sizeof kek);
+            memset(pt, 0x20 + t, sizeof pt);
+            uint8_t salt[16];
+            memset(salt, 0x30 + t, sizeof salt);
+            std::vector<uint8_t> scratch(crypto::argon2idScratchBytes(16));
+            for (int i = 0; i < 8; ++i) {
+                assert(crypto::aes256KeyWrap(kek, pt, 32, wrapped));
+                assert(crypto::aes256KeyUnwrap(kek, wrapped, 40, out));
+                assert(memcmp(out, pt, 32) == 0);
+                assert(crypto::pbkdf2HmacSha256(pt, 32, salt, 16, 64, tag, 32));
+                assert(crypto::argon2id(pt, 32, salt, 16, 1, 16, scratch.data(), scratch.size(), tag, 32));
+            }
+        });
+    }
+    for (auto &th : threads) th.join();
+    puts("PASS: 8-thread TSan crypto stress test");
+    return 0;
+}
+''')
+        subprocess.run(["clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                        "-DNATIVE_AKS_HOST_TEST=1", "-fsanitize=thread", "-pthread",
+                        "-I", str(ROOT), str(work / "test_tsan.cpp"),
+                        "-o", str(work / "test_tsan")], check=True)
+        subprocess.run([str(work / "test_tsan")], check=True)
+
+        # 3. ARM64 freestanding pure-integer check (zero FP/NEON instructions!)
+        llvm_objdump = Path("/opt/homebrew/opt/llvm/bin/llvm-objdump")
+        if llvm_objdump.exists():
+            (work / "check_nofp.cpp").write_text(r'''
+#include "NativeKeyStoreCrypto.h"
+#include "NativeKeyStoreKeybag.h"
+#include "NativeKeyStorePasscodePolicy.h"
+extern "C" void keep_refs() {
+    uint8_t k[32] = {}, pt[32] = {}, out[40] = {};
+    unixnu::aks_crypto::aes256KeyWrap(k, pt, 32, out);
+    unixnu::aks_crypto::sha256(pt, 32, out);
+    unixnu::aks_crypto::blake2b(pt, 32, out, 32);
+    unixnu::aks_keybag::KeybagEngine e;
+    (void)e.lockState();
+    unixnu::aks_policy::PasscodePolicyEngine p;
+    (void)p.stats();
+}
+''')
+            obj = work / "check_nofp.o"
+            subprocess.run(["clang++", "-target", "arm64-apple-darwin", "-std=c++17", "-O2",
+                            "-ffreestanding", "-nostdinc++", "-fno-exceptions", "-fno-rtti",
+                            "-mgeneral-regs-only", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(ROOT), "-c", str(work / "check_nofp.cpp"), "-o", str(obj)], check=True)
+            dis = subprocess.check_output([str(llvm_objdump), "-d", str(obj)], text=True)
+            bad = re.findall(r"\b(fadd|fsub|fmul|fdiv|fmov|fcmp|ld1|st1|fmla|fcvt)\b|\bq[0-9]+\b|\bv[0-9]+\b", dis)
+            assert not bad, f"Unexpected FP/NEON instructions: {bad[:10]}"
+            print("PASS: arm64 freestanding -nostdinc++ -mgeneral-regs-only (zero FP/NEON instructions)")
+
+
+if __name__ == "__main__":
+    main()

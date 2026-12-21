@@ -480,6 +480,13 @@ extern "C" {
 const uint8_t *test_get_slot(uint32_t idx) { return gDisk[idx]; }
 void native_aks_keybag_lock(void) { gKbMutex.lock(); }
 void native_aks_keybag_unlock(void) { gKbMutex.unlock(); }
+static bool gFailCopyin = false;
+void test_set_fail_copyin(bool fail) { gFailCopyin = fail; }
+int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
+    if (gFailCopyin || !uaddr || !dst) return 14;
+    memcpy(dst, reinterpret_cast<const void *>(static_cast<uintptr_t>(uaddr)), len);
+    return 0;
+}
 void native_keyevents_open_refused(void) { assert(false); }
 bool native_aks_state_enabled(void) { return true; }
 uint32_t native_aks_lock_state(void) { return 3; }
@@ -515,6 +522,28 @@ size_t native_aks_device_id(uint8_t *out, size_t cap) {
 #include "NativeKeyStoreEvents.cpp"
 
 extern "C" const uint8_t *test_get_slot(uint32_t idx);
+extern "C" void test_set_fail_copyin(bool fail);
+
+static size_t packVerifyItem(uint8_t *out, const void *item0, uint32_t len0,
+                             const void *item1 = nullptr, uint32_t len1 = 0) {
+    size_t pos = 0;
+    auto putItem = [&](const void *p, uint32_t l) {
+        out[pos++] = static_cast<uint8_t>(l & 0xff);
+        out[pos++] = static_cast<uint8_t>((l >> 8) & 0xff);
+        out[pos++] = static_cast<uint8_t>((l >> 16) & 0xff);
+        out[pos++] = static_cast<uint8_t>((l >> 24) & 0xff);
+        if (p && l) {
+            memcpy(out + pos, p, l);
+            pos += l;
+            uint32_t pad = (-l) & 3u;
+            memset(out + pos, 0, pad);
+            pos += pad;
+        }
+    };
+    putItem(item0, len0);
+    putItem(item1, len1);
+    return pos;
+}
 
 int main() {
     auto *dev = static_cast<AppleKeyStore *>(native_keyevents_allocate());
@@ -533,10 +562,12 @@ int main() {
     IOExternalMethodArguments wLeg{wIn, 2, wOut, 1, legacyBlob, sizeof legacyBlob, nullptr, 0, key, sizeof key};
     assert(c->externalMethod(10, &wLeg) == kIOReturnSuccess && wLeg.structureOutputSize == 40);
 
-    // sel=84 (aks_fv_owners_exist) reports 0 when no owner enrolled.
-    uint64_t fvIn[1] = {17}, fvOut[1] = {99};
-    IOExternalMethodArguments fv{fvIn, 1, fvOut, 1, nullptr, 0};
-    assert(c->externalMethod(84, &fv) == kIOReturnSuccess && fvOut[0] == 0);
+    // sel=84 (aks_fv_owners_exist, sub_op=17, 4 scalar in, 0 scalar out, optional DER OCTET STRING out).
+    uint8_t fvDer[16] = {};
+    uint64_t fvIn[4] = {17, 0, 0, 0};
+    IOExternalMethodArguments fv{fvIn, 4, nullptr, 0, fvDer, sizeof fvDer};
+    assert(c->externalMethod(84, &fv) == (IOReturn)0xe00002f0);
+    assert(fv.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x00);
 
     // Set passcode via PBKDF2 kernel hook -> Class C & A wrap emits 'UXKW'.
     const uint8_t pw[] = "MacOS-Pass-27";
@@ -572,24 +603,66 @@ int main() {
     assert(c->externalMethod(11, &uKbOk) == kIOReturnSuccess && uKbOk.structureOutputSize == 32);
     assert(memcmp(plain, key, 32) == 0);
 
-    // Verify passcode hook + sel=42 (aks_verify_password).
+    // Verify passcode hook + sel=42 (macOS 27.3 ABI: 5 scalar inputs, packed user buffer in in[2]/in[3]).
     assert(native_aks_verify_passcode_kernel(pw, sizeof pw - 1) == 0);
     assert(native_aks_verify_passcode_kernel(reinterpret_cast<const uint8_t *>("nope"), 4) == (int32_t)0xe00002ce);
-    IOExternalMethodArguments vpOk{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw - 1};
+    uint8_t packedOk[256] = {}, packedBad[256] = {};
+    size_t packedOkLen = packVerifyItem(packedOk, pw, sizeof pw - 1);
+    size_t packedBadLen = packVerifyItem(packedBad, "nope", 4);
+    uint64_t vpInOk[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
+                          reinterpret_cast<uintptr_t>(packedOk), packedOkLen, 0};
+    IOExternalMethodArguments vpOk{vpInOk, 5, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(42, &vpOk) == kIOReturnSuccess);
-    IOExternalMethodArguments vpBad{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, "nope", 4};
+    uint64_t vpInBad[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
+                           reinterpret_cast<uintptr_t>(packedBad), packedBadLen, 0};
+    IOExternalMethodArguments vpBad{vpInBad, 5, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(42, &vpBad) == (IOReturn)0xe00002ce);
-    uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
-    IOExternalMethodArguments vpUser{userBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw - 1};
+    // Malformed / copyin failure / per-user checks on sel=42.
+    test_set_fail_copyin(true);
+    assert(c->externalMethod(42, &vpOk) == kIOReturnBadArgument);
+    test_set_fail_copyin(false);
+    uint64_t vpTrunc[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
+                           reinterpret_cast<uintptr_t>(packedOk), 6, 0};
+    IOExternalMethodArguments vpTruncArgs{vpTrunc, 5, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(42, &vpTruncArgs) == kIOReturnBadArgument);
+    uint64_t vpUserIn[5] = {static_cast<uint64_t>(static_cast<int64_t>(-501)), 0,
+                            reinterpret_cast<uintptr_t>(packedOk), packedOkLen, 0};
+    IOExternalMethodArguments vpUser{vpUserIn, 5, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(42, &vpUser) == (IOReturn)0xe00002f0);
 
-    // Ownership enrollment flips sel=84 (sub-op 17) from 0 -> 1; unknown sub-op returns unsupported.
+    // sel=15 (aks_change_secret, macOS 27.3 ABI: 12 scalar inputs, 1 scalar output).
+    const uint8_t pw2[] = "MacOS-Pass-New-27";
+    uint64_t csOut[1] = {99};
+    uint64_t csBadOld[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>("wrong"), 5,
+                             reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0, 0, 0, 0, 0};
+    IOExternalMethodArguments csBad{csBadOld, 12, csOut, 1, nullptr, 0};
+    assert(c->externalMethod(15, &csBad) == (IOReturn)0xe00002ce && csBad.scalarOutputCount == 0);
+    // Reject non-zero KEK length.
+    uint64_t csKek[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw), sizeof pw - 1,
+                          reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0x1000, 32, 0, 0, 0};
+    IOExternalMethodArguments csKekArgs{csKek, 12, csOut, 1, nullptr, 0};
+    assert(c->externalMethod(15, &csKekArgs) == (IOReturn)0xe00002c7);
+    // Real passcode change via sel=15 (Argon2id!).
+    uint64_t csOk[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw), sizeof pw - 1,
+                         reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0, 0, 0, 0, 0};
+    IOExternalMethodArguments csOkArgs{csOk, 12, csOut, 1, nullptr, 0};
+    assert(c->externalMethod(15, &csOkArgs) == kIOReturnSuccess && csOkArgs.scalarOutputCount == 1 && csOut[0] == 0);
+    uint8_t packedNew[256] = {};
+    size_t packedNewLen = packVerifyItem(packedNew, pw2, sizeof pw2 - 1);
+    uint64_t vpInNew[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
+                           reinterpret_cast<uintptr_t>(packedNew), packedNewLen, 0};
+    IOExternalMethodArguments vpNew{vpInNew, 5, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(42, &vpNew) == kIOReturnSuccess);
+    assert(c->externalMethod(42, &vpOk) == (IOReturn)0xe00002ce);
+
+    // Ownership enrollment flips sel=84 (sub-op 17) to success + DER 04 01 01; unknown sub-op unsupported.
     uint8_t ownerTag[32] = {0xaa, 0xbb, 0xcc};
     assert(native_aks_enroll_ownership_kernel(ownerTag) == 0);
-    fvOut[0] = 99;
-    assert(c->externalMethod(84, &fv) == kIOReturnSuccess && fvOut[0] == 1);
-    uint64_t fvBadIn[1] = {18};
-    IOExternalMethodArguments fvBad{fvBadIn, 1, fvOut, 1, nullptr, 0};
+    fv.structureOutputSize = sizeof fvDer;
+    assert(c->externalMethod(84, &fv) == kIOReturnSuccess);
+    assert(fv.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x01);
+    uint64_t fvBadIn[4] = {18, 0, 0, 0};
+    IOExternalMethodArguments fvBad{fvBadIn, 4, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(84, &fvBad) == (IOReturn)0xe00002c7);
 
     // sel=7 reports unlocked-since-boot (4).
@@ -597,16 +670,19 @@ int main() {
     IOExternalMethodArguments ls{devBag, 1, lsOut, 1, nullptr, 0};
     assert(c->externalMethod(7, &ls) == kIOReturnSuccess && lsOut[0] == 4);
 
-    // Remove passcode -> sel=42 returns NotFound and existing Class C 'UXKW' / legacy blobs still unwrap.
-    assert(native_aks_remove_passcode_kernel(pw, sizeof pw - 1) == 0);
-    assert(c->externalMethod(42, &vpOk) == (IOReturn)0xe00002f0);
+    // Remove passcode via sel=15 (new_len == 0) -> sel=42 returns NotFound and legacy blob still unwraps.
+    uint64_t csRem[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1,
+                          0, 0, 0, 0, 0, 0, 0};
+    IOExternalMethodArguments csRemArgs{csRem, 12, csOut, 1, nullptr, 0};
+    assert(c->externalMethod(15, &csRemArgs) == kIOReturnSuccess && csRemArgs.scalarOutputCount == 1);
+    assert(c->externalMethod(42, &vpNew) == (IOReturn)0xe00002f0);
     IOExternalMethodArguments uLegAfter{wIn, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, legacyBlob, wLeg.structureOutputSize};
     assert(c->externalMethod(11, &uLegAfter) == kIOReturnSuccess && uLegAfter.structureOutputSize == 32);
 
     assert(c->clientClose() == kIOReturnSuccess);
     c->release();
     delete dev;
-    puts("PASS: NativeKeyStoreEvents keybag integration (legacy fallback, UXKW, sel 7/8/9/42/84, ownership, remove)");
+    puts("PASS: NativeKeyStoreEvents keybag integration (legacy fallback, UXKW, sel 7/8/9/15/42/84, ownership, remove)");
     return 0;
 }
 ''')

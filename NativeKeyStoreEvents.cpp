@@ -68,6 +68,12 @@ extern "C" __attribute__((weak)) void native_aks_keybag_free_scratch(void *ptr, 
 }
 extern "C" __attribute__((weak)) void native_aks_keybag_lock(void) {}
 extern "C" __attribute__((weak)) void native_aks_keybag_unlock(void) {}
+extern "C" __attribute__((weak)) int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
+    (void)uaddr;
+    (void)dst;
+    (void)len;
+    return 14;  // EFAULT
+}
 extern "C" void native_aks_call(uint32_t selector, int32_t result);
 extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) __attribute__((weak_import));
 extern "C" void native_aks_opened(void);
@@ -76,9 +82,10 @@ extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 namespace {
 constexpr uint32_t kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
 constexpr uint32_t kSelDeviceState = 17, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40;
+constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelChangeSecret = 15, kSelBagUuid = 23, kSelGeneration = 40;
 constexpr uint32_t kSelRefKey = 43, kSelVerifyPassword = 42, kSelFvOwnersExist = 84, kSelCacheFlow = 160;
 constexpr uint64_t kFvOpOwnersExist = 17;
+constexpr size_t kMaxPasscodeBytes = 256, kMaxPackedVerifyBytes = 528;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4;
@@ -722,9 +729,74 @@ public:
             args->scalarOutput[0] = 0;
             rc = kIOReturnSuccess;
             break;
+        case kSelChangeSecret: {
+            if (!keybagModeEnabled()) break;
+            if (args->scalarInputCount != 12 || !args->scalarInput ||
+                args->scalarOutputCount < 1 || !args->scalarOutput) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (isPerUserBag(args->scalarInput[0])) {
+                rc = perUserNotFoundEnabled() ? kAksNotFound : kAksUnsupported;
+                break;
+            }
+            // Reject KEK-based secret changes (unsupported without hardware SEP).
+            if (args->scalarInput[8] != 0) {
+                rc = kAksUnsupported;
+                break;
+            }
+            const int64_t oldLenSigned = static_cast<int64_t>(args->scalarInput[4]);
+            const int64_t newLenSigned = static_cast<int64_t>(args->scalarInput[6]);
+            if (oldLenSigned < 0 || oldLenSigned > static_cast<int64_t>(kMaxPasscodeBytes) ||
+                newLenSigned < 0 || newLenSigned > static_cast<int64_t>(kMaxPasscodeBytes)) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            const size_t oldLen = static_cast<size_t>(oldLenSigned);
+            const size_t newLen = static_cast<size_t>(newLenSigned);
+            uint8_t oldBuf[kMaxPasscodeBytes];
+            uint8_t newBuf[kMaxPasscodeBytes];
+            memset(oldBuf, 0, sizeof oldBuf);
+            memset(newBuf, 0, sizeof newBuf);
+            bool copyOk = true;
+            if (oldLen > 0) {
+                if (args->scalarInput[3] == 0 ||
+                    native_aks_keybag_copyin(args->scalarInput[3], oldBuf, oldLen) != 0) {
+                    copyOk = false;
+                }
+            }
+            if (copyOk && newLen > 0) {
+                if (args->scalarInput[5] == 0 ||
+                    native_aks_keybag_copyin(args->scalarInput[5], newBuf, newLen) != 0) {
+                    copyOk = false;
+                }
+            }
+            if (!copyOk) {
+                unixnu::aks_crypto::wipeMemory(oldBuf, sizeof oldBuf);
+                unixnu::aks_crypto::wipeMemory(newBuf, sizeof newBuf);
+                args->scalarOutputCount = 0;
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (newLen == 0) {
+                rc = static_cast<IOReturn>(native_aks_remove_passcode_kernel(oldBuf, oldLen));
+            } else {
+                rc = static_cast<IOReturn>(native_aks_set_passcode_kernel(
+                    oldBuf, oldLen, newBuf, newLen, unixnu::aks_keybag::kKdfArgon2id));
+            }
+            unixnu::aks_crypto::wipeMemory(oldBuf, sizeof oldBuf);
+            unixnu::aks_crypto::wipeMemory(newBuf, sizeof newBuf);
+            if (rc == kIOReturnSuccess) {
+                args->scalarOutput[0] = 0;
+                args->scalarOutputCount = 1;
+            } else {
+                args->scalarOutputCount = 0;
+            }
+            break;
+        }
         case kSelVerifyPassword: {
             if (!keybagModeEnabled()) break;
-            if (args->scalarInputCount < 1 || !args->scalarInput) {
+            if (args->scalarInputCount != 5 || !args->scalarInput) {
                 rc = kIOReturnBadArgument;
                 break;
             }
@@ -742,15 +814,36 @@ public:
                 rc = kAksNotFound;
                 break;
             }
-            if (!args->structureInput || args->structureInputSize == 0u) {
+            const uint64_t packedAddr = args->scalarInput[2];
+            const uint64_t packedLen = args->scalarInput[3];
+            if (packedAddr == 0 || packedLen < 4u || packedLen > kMaxPackedVerifyBytes) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            uint8_t packed[kMaxPackedVerifyBytes];
+            memset(packed, 0, sizeof packed);
+            if (native_aks_keybag_copyin(packedAddr, packed, static_cast<size_t>(packedLen)) != 0) {
+                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            // Item 0 format: little-endian u32 length followed by payload bytes padded to 4 bytes.
+            const uint32_t passLen = static_cast<uint32_t>(packed[0]) |
+                                     (static_cast<uint32_t>(packed[1]) << 8) |
+                                     (static_cast<uint32_t>(packed[2]) << 16) |
+                                     (static_cast<uint32_t>(packed[3]) << 24);
+            if (passLen == 0u || passLen > kMaxPasscodeBytes ||
+                static_cast<uint64_t>(4u) + passLen > packedLen) {
+                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
                 rc = kIOReturnBadArgument;
                 break;
             }
             auto cb = makeKeybagCallbacks();
             unixnu::aks_keybag::PreparedKey prep;
-            if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
-                    cb, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize,
-                    snap.salt, snap.kdf, prep)) {
+            const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
+                cb, packed + 4, passLen, snap.salt, snap.kdf, prep);
+            unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+            if (!derived) {
                 rc = kIOReturnBadArgument;
                 break;
             }
@@ -761,18 +854,29 @@ public:
         case kSelRefKey: rc = refKeyCall(args); break;
         case kSelFvOwnersExist: {
             if (!keybagModeEnabled()) break;
-            if (args->scalarInputCount >= 1 && args->scalarInput && args->scalarInput[0] != kFvOpOwnersExist) {
-                break;
-            }
-            if (!args->scalarOutput || args->scalarOutputCount < 1) {
+            if (args->scalarInputCount != 4 || !args->scalarInput || args->scalarOutputCount != 0) {
                 rc = kIOReturnBadArgument;
                 break;
             }
-            KeybagLockGuard guard;
-            if (!gKeybag.isInitialized()) break;
-            args->scalarOutput[0] = gKeybag.hasOwnership() ? 1u : 0u;
-            args->scalarOutputCount = 1;
-            rc = kIOReturnSuccess;
+            if (args->scalarInput[0] != kFvOpOwnersExist) {
+                break;
+            }
+            bool hasOwner = false;
+            {
+                KeybagLockGuard guard;
+                if (!gKeybag.isInitialized()) break;
+                hasOwner = gKeybag.hasOwnership();
+            }
+            if (args->structureOutput && args->structureOutputSize >= 3) {
+                uint8_t der[3] = {0x04, 0x01, static_cast<uint8_t>(hasOwner ? 1u : 0u)};
+                rc = writeOutput(args, der, sizeof der);
+                if (rc != kIOReturnSuccess) break;
+            } else if (args->structureOutputDescriptor) {
+                uint8_t der[3] = {0x04, 0x01, static_cast<uint8_t>(hasOwner ? 1u : 0u)};
+                rc = writeOutput(args, der, sizeof der);
+                if (rc != kIOReturnSuccess) break;
+            }
+            rc = hasOwner ? kIOReturnSuccess : kAksNotFound;
             break;
         }
         default: break;

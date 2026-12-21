@@ -562,12 +562,13 @@ int main() {
     IOExternalMethodArguments wLeg{wIn, 2, wOut, 1, legacyBlob, sizeof legacyBlob, nullptr, 0, key, sizeof key};
     assert(c->externalMethod(10, &wLeg) == kIOReturnSuccess && wLeg.structureOutputSize == 40);
 
-    // sel=84 (aks_fv_owners_exist, sub_op=17, 4 scalar in, 0 scalar out, optional DER OCTET STRING out).
+    // sel=84 (aks_fv_owners_exist, sub_op=17, 4 scalar in, 0 scalar out, optional DER SEQUENCE{OCTET STRING} out).
     uint8_t fvDer[16] = {};
     uint64_t fvIn[4] = {17, 0, 0, 0};
     IOExternalMethodArguments fv{fvIn, 4, nullptr, 0, fvDer, sizeof fvDer};
     assert(c->externalMethod(84, &fv) == (IOReturn)0xe00002f0);
-    assert(fv.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x00);
+    assert(fv.structureOutputSize == 5 && fvDer[0] == 0x30 && fvDer[1] == 0x03 &&
+           fvDer[2] == 0x04 && fvDer[3] == 0x01 && fvDer[4] == 0x00);
 
     // Set passcode via PBKDF2 kernel hook -> Class C & A wrap emits 'UXKW'.
     const uint8_t pw[] = "MacOS-Pass-27";
@@ -655,16 +656,18 @@ int main() {
     assert(c->externalMethod(42, &vpNew) == kIOReturnSuccess);
     assert(c->externalMethod(42, &vpOk) == (IOReturn)0xe00002ce);
 
-    // Ownership enrollment via sel=84 (sub_op=16) flips sub_op=17 to success + DER 04 01 01; unknown sub-op unsupported.
+    // Ownership enrollment via sel=84 (sub_op=16) flips sub_op=17 to success + DER 30 03 04 01 01; unknown sub-op unsupported.
     uint8_t fvGrantInBuf[8] = {0x30, 0x06, 0x04, 0x04, 1, 2, 3, 4};
     uint64_t fvGrantIn[4] = {16, 0, reinterpret_cast<uintptr_t>(fvGrantInBuf), sizeof fvGrantInBuf};
     fv.structureOutputSize = sizeof fvDer;
     IOExternalMethodArguments fvGrant{fvGrantIn, 4, nullptr, 0, fvDer, sizeof fvDer};
     assert(c->externalMethod(84, &fvGrant) == kIOReturnSuccess);
-    assert(fvGrant.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x01);
+    assert(fvGrant.structureOutputSize == 5 && fvDer[0] == 0x30 && fvDer[1] == 0x03 &&
+           fvDer[2] == 0x04 && fvDer[3] == 0x01 && fvDer[4] == 0x01);
     fv.structureOutputSize = sizeof fvDer;
     assert(c->externalMethod(84, &fv) == kIOReturnSuccess);
-    assert(fv.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x01);
+    assert(fv.structureOutputSize == 5 && fvDer[0] == 0x30 && fvDer[1] == 0x03 &&
+           fvDer[2] == 0x04 && fvDer[3] == 0x01 && fvDer[4] == 0x01);
     uint64_t fvDelIn[4] = {11, 0, 0, 0};
     IOExternalMethodArguments fvDel{fvDelIn, 4, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(84, &fvDel) == kIOReturnSuccess);
@@ -700,12 +703,17 @@ int main() {
     uint64_t tokIn[2] = {0, 0};
     IOExternalMethodArguments tokArgs{tokIn, 2, nullptr, 0, tokDer, sizeof tokDer};
     assert(c->externalMethod(74, &tokArgs) == kIOReturnSuccess);
-    assert(tokArgs.structureOutputSize == 70 && tokDer[0] == 0x04 && tokDer[1] == 68);
+    assert(tokArgs.structureOutputSize == 80 && tokDer[0] == 0x30 && tokDer[1] == 78 &&
+           tokDer[2] == 0x04 && tokDer[3] == 68 &&
+           tokDer[72] == 0x04 && tokDer[73] == 0x00 &&
+           tokDer[74] == 0x04 && tokDer[75] == 0x04 &&
+           tokDer[76] == 0 && tokDer[77] == 0 && tokDer[78] == 0 && tokDer[79] == 0);
     uint8_t verDer[128] = {};
     uint64_t verIn[3] = {0, 0, 0};
     IOExternalMethodArguments verArgs{verIn, 3, nullptr, 0, verDer, sizeof verDer};
     assert(c->externalMethod(76, &verArgs) == kIOReturnSuccess);
-    assert(verArgs.structureOutputSize == 70 && verDer[0] == 0x04 && verDer[1] == 68);
+    assert(verArgs.structureOutputSize == 72 && verDer[0] == 0x30 && verDer[1] == 70 &&
+           verDer[2] == 0x04 && verDer[3] == 68);
     uint64_t vsIn[1] = {0}, vsOut[1] = {0};
     IOExternalMethodArguments vsArgs{vsIn, 1, vsOut, 1, nullptr, 0};
     assert(c->externalMethod(78, &vsArgs) == kIOReturnSuccess && vsOut[0] == 68);
@@ -715,7 +723,9 @@ int main() {
     fv.structureOutputSize = sizeof fvDer;
     IOExternalMethodArguments sidpArgs{sidpIn, 4, nullptr, 0, fvDer, sizeof fvDer};
     assert(c->externalMethod(84, &sidpArgs) == kIOReturnSuccess);
-    assert(sidpArgs.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x00);
+    assert(sidpArgs.structureOutputSize == 9 &&
+           fvDer[0] == 0x30 && fvDer[1] == 0x07 && fvDer[2] == 0x04 && fvDer[3] == 0x05 &&
+           fvDer[4] == 0x30 && fvDer[5] == 0x03 && fvDer[6] == 0x04 && fvDer[7] == 0x01 && fvDer[8] == 0x00);
     uint8_t bsDer[256] = {};
     IOExternalMethodArguments bsArgs{nullptr, 0, nullptr, 0, bsDer, sizeof bsDer, nullptr, 0, verDer, verArgs.structureOutputSize};
     assert(c->externalMethod(85, &bsArgs) == kIOReturnSuccess && bsArgs.structureOutputSize > 80 && bsDer[0] == 0x31);

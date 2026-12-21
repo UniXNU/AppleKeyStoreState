@@ -1007,10 +1007,22 @@ public:
             }
             unixnu::aks_crypto::hmacSha256(devKey, sizeof devKey, payload, 36, payload + 36);
             unixnu::aks_crypto::wipeMemory(devKey, sizeof devKey);
-            uint8_t der[2 + kVerifierPayloadBytes];
-            der[0] = 0x04;
-            der[1] = static_cast<uint8_t>(kVerifierPayloadBytes);
-            memcpy(der + 2, payload, kVerifierPayloadBytes);
+            uint8_t der[2 + 2 + kVerifierPayloadBytes + 2 + 6];
+            der[0] = 0x30;
+            der[1] = static_cast<uint8_t>(2 + kVerifierPayloadBytes + 2 + 6);
+            der[2] = 0x04;
+            der[3] = static_cast<uint8_t>(kVerifierPayloadBytes);
+            memcpy(der + 4, payload, kVerifierPayloadBytes);
+            // Optional secondary octet string + 4-byte uint32 tail when caller requests metadata.
+            const size_t tail = 4 + kVerifierPayloadBytes;
+            der[tail] = 0x04;
+            der[tail + 1] = 0x00;
+            der[tail + 2] = 0x04;
+            der[tail + 3] = 0x04;
+            der[tail + 4] = 0x00;
+            der[tail + 5] = 0x00;
+            der[tail + 6] = 0x00;
+            der[tail + 7] = 0x00;
             unixnu::aks_crypto::wipeMemory(payload, sizeof payload);
             rc = writeOutput(args, der, sizeof der);
             unixnu::aks_crypto::wipeMemory(der, sizeof der);
@@ -1038,10 +1050,12 @@ public:
             }
             unixnu::aks_crypto::hmacSha256(devKey, sizeof devKey, payload, 36, payload + 36);
             unixnu::aks_crypto::wipeMemory(devKey, sizeof devKey);
-            uint8_t der[2 + kVerifierPayloadBytes];
-            der[0] = 0x04;
-            der[1] = static_cast<uint8_t>(kVerifierPayloadBytes);
-            memcpy(der + 2, payload, kVerifierPayloadBytes);
+            uint8_t der[2 + 2 + kVerifierPayloadBytes];
+            der[0] = 0x30;
+            der[1] = static_cast<uint8_t>(2 + kVerifierPayloadBytes);
+            der[2] = 0x04;
+            der[3] = static_cast<uint8_t>(kVerifierPayloadBytes);
+            memcpy(der + 4, payload, kVerifierPayloadBytes);
             unixnu::aks_crypto::wipeMemory(payload, sizeof payload);
             rc = writeOutput(args, der, sizeof der);
             unixnu::aks_crypto::wipeMemory(der, sizeof der);
@@ -1073,8 +1087,8 @@ public:
                     if (!gKeybag.isInitialized()) break;
                     hasOwner = gKeybag.hasOwnership();
                 }
-                if ((args->structureOutput && args->structureOutputSize >= 3) || args->structureOutputDescriptor) {
-                    uint8_t der[3] = {0x04, 0x01, static_cast<uint8_t>(hasOwner ? 1u : 0u)};
+                uint8_t der[5] = {0x30, 0x03, 0x04, 0x01, static_cast<uint8_t>(hasOwner ? 1u : 0u)};
+                if ((args->structureOutput && args->structureOutputSize >= sizeof der) || args->structureOutputDescriptor) {
                     rc = writeOutput(args, der, sizeof der);
                     if (rc != kIOReturnSuccess) break;
                 }
@@ -1108,9 +1122,9 @@ public:
                     rc = static_cast<IOReturn>(gKeybag.enrollOwnershipTag(ownerTag, cb));
                 }
                 unixnu::aks_crypto::wipeMemory(ownerTag, sizeof ownerTag);
+                uint8_t der[5] = {0x30, 0x03, 0x04, 0x01, 0x01};
                 if (rc == kIOReturnSuccess &&
-                    ((args->structureOutput && args->structureOutputSize >= 3) || args->structureOutputDescriptor)) {
-                    uint8_t der[3] = {0x04, 0x01, 0x01};
+                    ((args->structureOutput && args->structureOutputSize >= sizeof der) || args->structureOutputDescriptor)) {
                     rc = writeOutput(args, der, sizeof der);
                 }
                 break;
@@ -1126,8 +1140,8 @@ public:
                 break;
             }
             if (subOp == kFvOpSidpStatus) {
-                if ((args->structureOutput && args->structureOutputSize >= 3) || args->structureOutputDescriptor) {
-                    uint8_t der[3] = {0x04, 0x01, 0x00};
+                uint8_t der[9] = {0x30, 0x07, 0x04, 0x05, 0x30, 0x03, 0x04, 0x01, 0x00};
+                if ((args->structureOutput && args->structureOutputSize >= sizeof der) || args->structureOutputDescriptor) {
                     rc = writeOutput(args, der, sizeof der);
                     if (rc != kIOReturnSuccess) break;
                 }

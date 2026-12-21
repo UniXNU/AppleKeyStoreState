@@ -10,6 +10,16 @@
 #include <stdint.h>
 #include "NativeKeyStoreKeybag.h"
 
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+#include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/mount.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#endif
+
 namespace unixnu::aks_keybag_file {
 
 constexpr char kDefaultKeybagPath[] = "/private/var/.unixnu-aks-keybag-v1";
@@ -43,13 +53,6 @@ inline int validateKeybagAttrs(const FileAttrs &a, bool allowEmpty) {
 }
 
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
-#include <sys/errno.h>
-#include <sys/fcntl.h>
-#include <sys/mount.h>
-#include <sys/types.h>
-#include <sys/uio.h>
-#include <sys/vnode.h>
-#include <sys/vnode_if.h>
 
 inline int checkVnode(vnode_t vp, vfs_context_t ctx, dev_t expectedDev, bool allowEmpty, uint64_t &sizeOut) {
     vnode_t dev = vfs_devvp(vnode_mount(vp));

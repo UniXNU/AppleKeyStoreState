@@ -10,6 +10,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+#include <sys/errno.h>
+#include <sys/fcntl.h>
+#include <sys/mount.h>
+#include <sys/random.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#endif
+
 namespace unixnu::aks_identity {
 
 constexpr char kDefaultIdentityPath[] = "/private/var/.unixnu-aks-identity-v1";
@@ -43,14 +54,6 @@ inline int validateIdentityAttrs(const IdentityFileAttrs &a, bool create) {
 }
 
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
-#include <sys/errno.h>
-#include <sys/fcntl.h>
-#include <sys/mount.h>
-#include <sys/random.h>
-#include <sys/types.h>
-#include <sys/uio.h>
-#include <sys/vnode.h>
-#include <sys/vnode_if.h>
 
 inline int transferIdentityVnode(vnode_t file, vfs_context_t context, dev_t expectedDataDevice,
                                  uint8_t identityOut[kIdentityBytes], bool create) {

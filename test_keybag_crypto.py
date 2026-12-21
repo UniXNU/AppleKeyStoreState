@@ -695,7 +695,12 @@ int main() {
     IOExternalMethodArguments ulNew{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw2, sizeof pw2 - 1};
     assert(c->externalMethod(9, &ulNew) == kIOReturnSuccess);
 
-    // sel=76 (aks_fv_new_verifier) & sel=78 (aks_fv_get_size).
+    // sel=74 (aks_fv_new_access_token), sel=76 (aks_fv_new_verifier), sel=78 (aks_fv_get_size).
+    uint8_t tokDer[128] = {};
+    uint64_t tokIn[2] = {0, 0};
+    IOExternalMethodArguments tokArgs{tokIn, 2, nullptr, 0, tokDer, sizeof tokDer};
+    assert(c->externalMethod(74, &tokArgs) == kIOReturnSuccess);
+    assert(tokArgs.structureOutputSize == 70 && tokDer[0] == 0x04 && tokDer[1] == 68);
     uint8_t verDer[128] = {};
     uint64_t verIn[3] = {0, 0, 0};
     IOExternalMethodArguments verArgs{verIn, 3, nullptr, 0, verDer, sizeof verDer};
@@ -704,6 +709,24 @@ int main() {
     uint64_t vsIn[1] = {0}, vsOut[1] = {0};
     IOExternalMethodArguments vsArgs{vsIn, 1, vsOut, 1, nullptr, 0};
     assert(c->externalMethod(78, &vsArgs) == kIOReturnSuccess && vsOut[0] == 68);
+
+    // sel=84 sub_op=26 (aks_fv_sidp_status) and sel=85 (aks_fv_get_blob_state, 13 DER keys).
+    uint64_t sidpIn[4] = {26, 0, 0, 0};
+    fv.structureOutputSize = sizeof fvDer;
+    IOExternalMethodArguments sidpArgs{sidpIn, 4, nullptr, 0, fvDer, sizeof fvDer};
+    assert(c->externalMethod(84, &sidpArgs) == kIOReturnSuccess);
+    assert(sidpArgs.structureOutputSize == 3 && fvDer[0] == 0x04 && fvDer[1] == 0x01 && fvDer[2] == 0x00);
+    uint8_t bsDer[256] = {};
+    IOExternalMethodArguments bsArgs{nullptr, 0, nullptr, 0, bsDer, sizeof bsDer, nullptr, 0, verDer, verArgs.structureOutputSize};
+    assert(c->externalMethod(85, &bsArgs) == kIOReturnSuccess && bsArgs.structureOutputSize > 80 && bsDer[0] == 0x31);
+    auto hasBsKey = [&](const char *k) {
+        size_t kl = strlen(k);
+        for (size_t i = 0; i + kl <= bsArgs.structureOutputSize; ++i) {
+            if (memcmp(bsDer + i, k, kl) == 0) return true;
+        }
+        return false;
+    };
+    assert(hasBsKey("kt") && hasBsKey("kid") && hasBsKey("id") && hasBsKey("sfa") && hasBsKey("sb") && hasBsKey("vgsg"));
 
     // sel=88, 94, 107.
     IOExternalMethodArguments emptyArgs{nullptr, 0, nullptr, 0, nullptr, 0};

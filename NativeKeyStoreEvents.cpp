@@ -83,11 +83,13 @@ namespace {
 constexpr uint32_t kSelSaveBag = 3, kSelLoadBag = 6, kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
 constexpr uint32_t kSelDeviceState = 17, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelStashCreate = 34, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelChangeSecret = 15, kSelBagUuid = 23, kSelGeneration = 40;
-constexpr uint32_t kSelRefKey = 43, kSelVerifyPassword = 42, kSelFvNewVerifier = 76, kSelFvGetSize = 78, kSelFvOwnersExist = 84;
+constexpr uint32_t kSelRefKey = 43, kSelVerifyPassword = 42, kSelFvNewAccessToken = 74, kSelFvNewVerifier = 76;
+constexpr uint32_t kSelFvGetSize = 78, kSelFvOwnersExist = 84, kSelFvGetBlobState = 85;
 constexpr uint32_t kSelChangeSecretEpilogue = 88, kSelSeSupportInRm = 94, kSelSeSupportInRmIsSet = 107;
 constexpr uint32_t kSelMementoGetState = 139, kSelGetInternalState = 142, kSelCacheFlow = 160;
-constexpr uint64_t kFvOpDeleteVerifier = 11, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17, kFvOpLockVolumeBag = 25;
-constexpr uint32_t kVerifierMagic = 0x56465855u;  // 'UXFV' little-endian
+constexpr uint64_t kFvOpDeleteVerifier = 11, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17, kFvOpLockVolumeBag = 25, kFvOpSidpStatus = 26;
+constexpr uint32_t kVerifierMagic = 0x56465855u;     // 'UXFV' little-endian
+constexpr uint32_t kAccessTokenMagic = 0x54415855u;  // 'UXAT' little-endian
 constexpr size_t kVerifierPayloadBytes = 4u + 32u + 32u;  // magic(4) + id(32) + mac(32)
 constexpr size_t kMaxPasscodeBytes = 256, kMaxPackedVerifyBytes = 528, kMaxFvDerInBytes = 512;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
@@ -596,6 +598,37 @@ extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity
     return w.ok ? w.n : 0;
 }
 
+// DER SET matching macOS 27.3 _aks_fv_get_blob_state (selector 85) schema (13 keys).
+extern "C" size_t native_aks_encode_fv_blob_state(uint8_t *out, size_t capacity,
+                                                  const uint8_t kid16[16], const uint8_t id16[16]) {
+    uint32_t sfa = 0, sb = 0;
+    if (keybagModeEnabled()) {
+        auto cb = makeKeybagCallbacks();
+        KeybagLockGuard guard;
+        if (gKeybag.isInitialized()) {
+            sfa = gKeybag.failedAttempts();
+            sb = gKeybag.blockedRemainingSec(cb);
+        }
+    }
+    struct Entry { const char *key; uint64_t value; };
+    const Entry entries[] = {
+        {"kt", 0}, {"f", 0}, {"kv", 1}, {"sr", 0},
+        {"sfa", sfa}, {"sfao", 0}, {"sb", sb}, {"sbo", 0},
+        {"cap", 0}, {"refc", 0}, {"vgsg", 0},
+    };
+    size_t total = octetEntrySize("kid", 16) + octetEntrySize("id", 16);
+    for (const Entry &e : entries) total += entrySize(e.key, e.value);
+    DerWriter w{out, capacity};
+    w.put(0x31); w.len(total);
+    putIntEntry(w, "kt", 0);
+    putOctetEntry(w, "kid", kid16, 16);
+    putOctetEntry(w, "id", id16, 16);
+    for (size_t i = 1; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        putIntEntry(w, entries[i].key, entries[i].value);
+    }
+    return w.ok ? w.n : 0;
+}
+
 // DER SET of SEQUENCE{UTF8String, INTEGER|OCTET STRING} for aks_get_configuration (selector 31).
 // Matches macOS AppleKeyStore defaults (gp=0 -> MKBDeviceGetGracePeriod returns { GracePeriod = 0; }).
 extern "C" size_t native_aks_encode_config(uint8_t *out, size_t capacity, const uint8_t *groupUuid, const uint8_t *userUuid) {
@@ -952,6 +985,37 @@ public:
             break;
         }
         case kSelRefKey: rc = refKeyCall(args); break;
+        case kSelFvNewAccessToken: {
+            if (!keybagModeEnabled()) break;
+            if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            {
+                KeybagLockGuard guard;
+                if (!gKeybag.isInitialized()) break;
+                if (gKeybag.isCorrupted()) { rc = kAksNotPermitted; break; }
+            }
+            uint8_t devKey[32];
+            if (!deviceKey(devKey)) { rc = kAksError; break; }
+            uint8_t payload[kVerifierPayloadBytes];
+            unixnu::aks_crypto::storeLe32(payload, kAccessTokenMagic);
+            if (!refKeyRandomBytes(payload + 4, 32)) {
+                unixnu::aks_crypto::wipeMemory(devKey, sizeof devKey);
+                rc = kAksError;
+                break;
+            }
+            unixnu::aks_crypto::hmacSha256(devKey, sizeof devKey, payload, 36, payload + 36);
+            unixnu::aks_crypto::wipeMemory(devKey, sizeof devKey);
+            uint8_t der[2 + kVerifierPayloadBytes];
+            der[0] = 0x04;
+            der[1] = static_cast<uint8_t>(kVerifierPayloadBytes);
+            memcpy(der + 2, payload, kVerifierPayloadBytes);
+            unixnu::aks_crypto::wipeMemory(payload, sizeof payload);
+            rc = writeOutput(args, der, sizeof der);
+            unixnu::aks_crypto::wipeMemory(der, sizeof der);
+            break;
+        }
         case kSelFvNewVerifier: {
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0) {
@@ -1061,6 +1125,45 @@ public:
                 }
                 break;
             }
+            if (subOp == kFvOpSidpStatus) {
+                if ((args->structureOutput && args->structureOutputSize >= 3) || args->structureOutputDescriptor) {
+                    uint8_t der[3] = {0x04, 0x01, 0x00};
+                    rc = writeOutput(args, der, sizeof der);
+                    if (rc != kIOReturnSuccess) break;
+                }
+                rc = kIOReturnSuccess;
+                break;
+            }
+            break;
+        }
+        case kSelFvGetBlobState: {
+            if (!keybagModeEnabled()) break;
+            if (args->scalarInputCount != 0 || args->scalarOutputCount != 0 ||
+                !args->structureInput || args->structureInputSize == 0) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            {
+                KeybagLockGuard guard;
+                if (!gKeybag.isInitialized()) break;
+                if (gKeybag.isCorrupted()) { rc = kAksNotPermitted; break; }
+            }
+            uint8_t key[32], kid[32], id[32];
+            memset(kid, 0, sizeof kid);
+            memset(id, 0, sizeof id);
+            if (deviceKey(key)) {
+                const uint8_t kl = 'K', il = 'I';
+                Sha256 hk, hi;
+                hk.update(key, 32); hk.update(&kl, 1); hk.final(kid);
+                hi.update(key, 32); hi.update(&il, 1);
+                hi.update(static_cast<const uint8_t *>(args->structureInput), args->structureInputSize);
+                hi.final(id);
+                unixnu::aks_crypto::wipeMemory(key, sizeof key);
+            }
+            uint8_t der[256];
+            size_t n = native_aks_encode_fv_blob_state(der, sizeof der, kid, id);
+            if (!n) { rc = kIOReturnNoSpace; break; }
+            rc = writeOutput(args, der, n);
             break;
         }
         case kSelChangeSecretEpilogue:

@@ -322,14 +322,17 @@ class KeybagEngine {
     }
 
     void lockVolatileClassesLocked() {
-        // Class A, B, and P keys are wiped from RAM while locked; C and D remain available after first unlock.
+        // Class A and P keys are wiped from RAM while locked; C and D remain available after first unlock. B is not wiped:
+        // version 1 wrapped AfterFirstUnlock items (ck) with it. classAvailable() closes class 2 instead.
         aks_crypto::wipeMemory(classKey_[kIdxA], kKeyBytes);
-        aks_crypto::wipeMemory(classKey_[kIdxB], kKeyBytes);
         aks_crypto::wipeMemory(classKey_[kIdxP], kKeyBytes);
         classLoaded_[kIdxA] = false;
-        classLoaded_[kIdxB] = false;
         classLoaded_[kIdxP] = false;
         aks_crypto::wipeMemory(masterKey_, sizeof masterKey_);
+    }
+
+    bool classAvailable(ClassIndex idx, uint32_t rawClass) const {
+        return classLoaded_[idx] && !(locked_ && rawClass == 2u);
     }
 
     bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
@@ -849,7 +852,7 @@ public:
         ClassIndex idx;
         if (!mapProtectionClass(rawClass, idx)) return kStatusNotFound;
         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
-        if (!classLoaded_[idx]) return kStatusNotPermitted;
+        if (!classAvailable(idx, rawClass)) return kStatusNotPermitted;
 
         // Plaintext payload: [len_le16, reserved(6)] + plain + zero pad to 8-byte boundary.
         uint8_t buf[8u + kWrapMaxPlainBytes];
@@ -890,7 +893,7 @@ public:
         }
         if (blob[5] != static_cast<uint8_t>(rawClass & 0xffu)) return kStatusError;
         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
-        if (!classLoaded_[idx]) return kStatusNotPermitted;
+        if (!classAvailable(idx, rawClass)) return kStatusNotPermitted;
 
         const size_t wrappedLen = blobLen - kWrapHeaderBytes;
         if ((wrappedLen % 8u) != 0u || wrappedLen > 8u + 8u + kWrapMaxPlainBytes) return kStatusError;

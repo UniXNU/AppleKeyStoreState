@@ -478,7 +478,7 @@ static void testKeyClassMapping() {
         {9, "55584b57010900006043daf5a06fbf9a16182c0f3446830de55693fc1954b1eb872714335fc185bf"},
         {12, "55584b57010c0000e347ec1ba80a51a47c1f88a413a066b6725c7afee436b4ca612a15e91a337333"},
     };
-    auto openV1 = [&](kb::KeybagEngine &e) {
+    auto openV1 = [&](kb::KeybagEngine &e, bool locked = false) {
         for (const V1Blob &b : v1) {
             uint8_t raw[40];
             for (size_t i = 0; i < sizeof raw; ++i) {
@@ -486,7 +486,10 @@ static void testKeyClassMapping() {
                 raw[i] = static_cast<uint8_t>(strtoul(byteHex, nullptr, 16));
             }
             assert(kb::KeybagEngine::isKeybagBlob(raw, sizeof raw));
-            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) == kb::kStatusSuccess);
+            const bool closed = locked && (b.cls == 6 || b.cls == 12);
+            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) ==
+                   (closed ? kb::kStatusNotPermitted : kb::kStatusSuccess));
+            if (closed) continue;
             assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
         }
     };
@@ -512,6 +515,9 @@ static void testKeyClassMapping() {
     // Screen lock: only the WhenUnlocked classes (ak, aku, akpu) close.
     assert(engine.lock() == kb::kStatusSuccess);
     for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, c != 6 && c != 9 && c != 12);
+    // Version 1 wrapped ck (7) with the class B key, which file class 2 loses at screen lock.
+    openV1(engine, true);
+    assert(engine.wrapKey(2, key, sizeof key, out, sizeof out, outLen) == kb::kStatusNotPermitted);
 
     // Restart: everything is closed until the first unlock, then both envelope versions open.
     kb::KeybagEngine rebooted;

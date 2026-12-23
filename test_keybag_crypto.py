@@ -604,6 +604,39 @@ int main() {
     assert(c->externalMethod(11, &uKbOk) == kIOReturnSuccess && uKbOk.structureOutputSize == 32);
     assert(memcmp(plain, key, 32) == 0);
 
+    // sel=9 (aks_unlock_device, macOS 27.3 ABI: handle, user pointer, length, is-ACM flag; no structure input).
+    auto unlockScalars = [&](int64_t bag, const void *p, uint64_t n, uint64_t isAcm) {
+        uint64_t in[4] = {static_cast<uint64_t>(bag), reinterpret_cast<uintptr_t>(p), n, isAcm};
+        IOExternalMethodArguments a{in, 4, nullptr, 0, nullptr, 0};
+        return c->externalMethod(9, &a);
+    };
+    auto expectState = [&](bool wantLocked, uint32_t wantFails) {
+        native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+        assert(hasPw && locked == wantLocked && fails == wantFails);
+    };
+    const int64_t unlockBags[] = {-3, -501};
+    for (int64_t bag : unlockBags) {
+        assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
+        assert(unlockScalars(bag, nullptr, 0, 0) == (IOReturn)0xe00002e2);
+        expectState(true, 0);
+        assert(unlockScalars(bag, "nope", 4, 0) == (IOReturn)0xe00002ce);
+        expectState(true, 1);
+        assert(unlockScalars(bag, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+        expectState(false, 0);
+    }
+    // Unreadable, malformed and ACM-handle inputs are not passcode guesses: still locked, no failure recorded.
+    assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
+    test_set_fail_copyin(true);
+    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnBadArgument);
+    test_set_fail_copyin(false);
+    assert(unlockScalars(-3, nullptr, sizeof pw - 1, 0) == kIOReturnBadArgument);
+    assert(unlockScalars(-3, pw, 257, 0) == kIOReturnBadArgument);
+    assert(unlockScalars(-3, pw, static_cast<uint64_t>(int64_t{-1}), 0) == kIOReturnBadArgument);
+    const uint8_t acmHandle[16] = {1, 2, 3};
+    assert(unlockScalars(-3, acmHandle, sizeof acmHandle, 1) == (IOReturn)0xe00002c7);
+    expectState(true, 0);
+    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+
     // Verify passcode hook + sel=42 (macOS 27.3 ABI: 5 scalar inputs, packed user buffer in in[2]/in[3]).
     assert(native_aks_verify_passcode_kernel(pw, sizeof pw - 1) == 0);
     assert(native_aks_verify_passcode_kernel(reinterpret_cast<const uint8_t *>("nope"), 4) == (int32_t)0xe00002ce);

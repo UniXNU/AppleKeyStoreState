@@ -522,9 +522,52 @@ static void testKeyClassMapping() {
     openV1(rebooted);
 }
 
+// The clock is uptime, so a deadline recorded in one boot means nothing in the next.
+static void testBackoffAcrossRestart() {
+    MockEnv env;
+    env.now = 3000;
+    auto cb = makeCb(env);
+    kb::KeybagEngine engine;
+    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    const uint8_t pw[] = "restart-pass", bad[] = "restart-typo";
+    uint8_t salt[kb::kSaltBytes];
+    mockRng(&env, salt, sizeof salt);
+    kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+    kb::PreparedKey prep, badPrep;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw, sizeof pw - 1, salt, params, prep));
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, bad, sizeof bad - 1, salt, params, badPrep));
+    assert(engine.commitPasscodeChange(nullptr, prep, cb) == kb::kStatusSuccess);
+
+    auto restartAt = [&](uint64_t uptime, uint32_t wantFailures, uint32_t wantWait) {
+        env.now = uptime;
+        kb::KeybagEngine e;
+        assert(e.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+        assert(e.isLocked() && e.failedAttempts() == wantFailures);
+        assert(e.blockedRemainingSec(cb) == wantWait);
+    };
+    for (int i = 0; i < 4; ++i) assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusWrongPasscode);
+    restartAt(30, 4, 0);
+    env.now = 3000;
+    assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
+    assert(engine.blockedRemainingSec(cb) == 60);
+
+    // An early restart waits the full step once, not until the previous boot's uptime; a late one cannot skip it.
+    restartAt(30, 5, 60);
+    restartAt(90000, 5, 60);
+
+    env.now = 30;
+    kb::KeybagEngine rebooted;
+    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusBlocked && rebooted.failedAttempts() == 5);
+    env.now = 90;
+    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusSuccess);
+    restartAt(30, 0, 0);
+}
+
 int main() {
     testCryptoVectors();
     testKeybagLifecycle();
+    testBackoffAcrossRestart();
     testKeyClassMapping();
     puts("PASS: crypto vectors (SHA-256, HMAC, PBKDF2, AES-256 FIPS197, RFC3394, BLAKE2b, Argon2id p=1), dual-slot keybag, and passcode policy");
     return 0;

@@ -166,7 +166,7 @@ struct SlotOffsets {
     static constexpr size_t kKdfMemKiB = 28;
     static constexpr size_t kPbkdf2Iters = 32;
     static constexpr size_t kFailedAttempts = 36;
-    static constexpr size_t kBlockedUntilSec = 40;
+    // Bytes 40..47 are reserved (zero).
     static constexpr size_t kSalt = 48;            // 32 B
     static constexpr size_t kWrappedMaster = 80;   // 40 B
     static constexpr size_t kWrappedClass = 120;   // 5 * 40 = 200 B
@@ -182,7 +182,6 @@ struct SlotImage {
     uint32_t kdfMemKiB = 0;
     uint32_t pbkdf2Iters = 0;
     uint32_t failedAttempts = 0;
-    uint64_t blockedUntilSec = 0;
     uint8_t salt[kSaltBytes] = {};
     uint8_t wrappedMaster[kWrappedKeyBytes] = {};
     uint8_t wrappedClass[kNumClasses][kWrappedKeyBytes] = {};
@@ -203,7 +202,6 @@ struct SlotImage {
         aks_crypto::storeLe32(out + SlotOffsets::kKdfMemKiB, kdfMemKiB);
         aks_crypto::storeLe32(out + SlotOffsets::kPbkdf2Iters, pbkdf2Iters);
         aks_crypto::storeLe32(out + SlotOffsets::kFailedAttempts, failedAttempts);
-        aks_crypto::storeLe64(out + SlotOffsets::kBlockedUntilSec, blockedUntilSec);
         memcpy(out + SlotOffsets::kSalt, salt, kSaltBytes);
         memcpy(out + SlotOffsets::kWrappedMaster, wrappedMaster, kWrappedKeyBytes);
         memcpy(out + SlotOffsets::kWrappedClass, wrappedClass, sizeof wrappedClass);
@@ -231,7 +229,6 @@ struct SlotImage {
         kdfMemKiB = aks_crypto::loadLe32(in + SlotOffsets::kKdfMemKiB);
         pbkdf2Iters = aks_crypto::loadLe32(in + SlotOffsets::kPbkdf2Iters);
         failedAttempts = aks_crypto::loadLe32(in + SlotOffsets::kFailedAttempts);
-        blockedUntilSec = aks_crypto::loadLe64(in + SlotOffsets::kBlockedUntilSec);
         if (generation == 0u) return false;
         memcpy(salt, in + SlotOffsets::kSalt, kSaltBytes);
         memcpy(wrappedMaster, in + SlotOffsets::kWrappedMaster, kWrappedKeyBytes);
@@ -443,7 +440,8 @@ public:
         hasPasscode_ = (slot_.flags & kSlotFlagHasPasscode) != 0u;
         hasOwnership_ = (slot_.flags & kSlotFlagHasOwnership) != 0u;
         failedAttempts_ = slot_.failedAttempts;
-        blockedUntilSec_ = slot_.blockedUntilSec;
+        // Not a stored deadline: the clock is uptime, so one recorded before a restart could block for hours or not at all.
+        startBackoffLocked(cb);
         initialized_ = true;
 
         if (!hasPasscode_) {
@@ -646,7 +644,6 @@ public:
             SlotImage next = slot_;
             next.generation = generation_ + 1u;
             next.failedAttempts = 0u;
-            next.blockedUntilSec = 0u;
             uint32_t target = 0;
             if (persistLocked(cb, next, target)) {
                 slot_ = next;
@@ -684,7 +681,6 @@ public:
             SlotImage next = slot_;
             next.generation = generation_ + 1u;
             next.failedAttempts = 0u;
-            next.blockedUntilSec = 0u;
             uint32_t target = 0;
             if (persistLocked(cb, next, target)) {
                 slot_ = next;
@@ -742,7 +738,6 @@ public:
         next.pbkdf2Iters = newPrepared.pbkdf2Iters;
         next.generation = generation_ + 1u;
         next.failedAttempts = 0u;
-        next.blockedUntilSec = 0u;
         memcpy(next.salt, newPrepared.salt, kSaltBytes);
         const bool wrapOk = aks_crypto::aes256KeyWrap(newComposite, masterKey_, kKeyBytes, next.wrappedMaster);
         aks_crypto::wipeMemory(newComposite, sizeof newComposite);
@@ -794,7 +789,6 @@ public:
         next.pbkdf2Iters = 0u;
         next.generation = generation_ + 1u;
         next.failedAttempts = 0u;
-        next.blockedUntilSec = 0u;
         memset(next.salt, 0, kSaltBytes);
         const bool wrapOk = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next.wrappedMaster);
         aks_crypto::wipeMemory(devKek, sizeof devKek);
@@ -945,16 +939,17 @@ public:
     }
 
 private:
+    void startBackoffLocked(const KeybagCallbacks &cb) {
+        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
+        blockedUntilSec_ = (wait > 0u && cb.nowSeconds) ? cb.nowSeconds(cb.ctx) + wait : 0u;
+    }
+
     void recordFailureLocked(const KeybagCallbacks &cb) {
         ++failedAttempts_;
-        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
-        if (wait > 0u && cb.nowSeconds) {
-            blockedUntilSec_ = cb.nowSeconds(cb.ctx) + wait;
-        }
+        startBackoffLocked(cb);
         SlotImage next = slot_;
         next.generation = generation_ + 1u;
         next.failedAttempts = failedAttempts_;
-        next.blockedUntilSec = blockedUntilSec_;
         uint32_t target = 0;
         if (persistLocked(cb, next, target)) {
             slot_ = next;

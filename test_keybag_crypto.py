@@ -282,8 +282,8 @@ static void testKeybagLifecycle() {
     uint8_t plainOut[kb::kWrapMaxPlainBytes];
     size_t lenA = 0, lenC = 0, lenP = 0, pLen = 0;
 
-    assert(engine.wrapKey(kb::kKeyClassA, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
-    assert(engine.wrapKey(kb::kKeyClassC, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassAk, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassCk, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
     assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof sampleKey, blobP, sizeof blobP, lenP) == kb::kStatusNotFound);
 
     // 3. Enable passcode with Argon2id (small 32 KiB x 2 passes for fast unit test)
@@ -300,9 +300,9 @@ static void testKeybagLifecycle() {
     // 4. Lock -> A, B, P blocked (0xe00002e2), C and D still readable
     assert(engine.lock() == kb::kStatusSuccess);
     assert(engine.isLocked() && engine.lockState() == kb::kLockLocked);
-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
-    assert(engine.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassCk, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(pLen == sizeof sampleKey && memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
 
     // 5. Wrong passcode escalation & backoff; bag wrap/unwrap NEVER returns 0xe007c008
@@ -317,7 +317,7 @@ static void testKeybagLifecycle() {
     assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
     assert(engine.blockedRemainingSec(cb) == 60);
     // While blocked, bag unwrap MUST return 0xe00002e2, NEVER 0xe007c008.
-    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen);
+    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen);
     assert(unwrapRc == kb::kStatusNotPermitted && unwrapRc != kb::kStatusBlocked);
     assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusBlocked);  // even right passcode blocked during backoff
 
@@ -333,7 +333,7 @@ static void testKeybagLifecycle() {
     env.now += 61;
     assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusSuccess);
     assert(!engine.isLocked() && engine.failedAttempts() == 0);
-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
@@ -353,7 +353,7 @@ static void testKeybagLifecycle() {
 
     // Now succeed change -> existing blobs remain decryptable!
     assert(engine.commitPasscodeChange(&prep1, prep2, cb) == kb::kStatusSuccess);
-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
@@ -378,7 +378,7 @@ static void testKeybagLifecycle() {
     kb::KeybagEngine corrupt;
     assert(corrupt.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusNotPermitted);
     assert(corrupt.isCorrupted() && corrupt.isLocked());
-    assert(corrupt.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+    assert(corrupt.unwrapKey(kb::kKeyClassCk, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
 
     // Restore intact slots and test passcode_reset=1 wipe
     memcpy(env.slots[0], savedSlot0, kb::kSlotSize);
@@ -451,9 +451,81 @@ static void testKeybagLifecycle() {
     assert(st.policiesPassed == 1 && st.policiesFailed == 2 && st.biometryRejected == 2 && st.sepRejected == 3);
 }
 
+// Class IDs follow keyclass_t: ak=6 ck=7 dk=8, this-device-only aku=9 cku=10 dku=11, akpu=12.
+static void testKeyClassMapping() {
+    MockEnv env;
+    auto cb = makeCb(env);
+    kb::KeybagEngine engine;
+    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    const uint8_t pw[] = "class-map-pass";
+    uint8_t salt[kb::kSaltBytes];
+    mockRng(&env, salt, sizeof salt);
+    kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+    kb::PreparedKey prep;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw, sizeof pw - 1, salt, params, prep));
+    assert(engine.commitPasscodeChange(nullptr, prep, cb) == kb::kStatusSuccess);
+
+    uint8_t key[16], out[kb::kWrapMaxPlainBytes];
+    for (unsigned i = 0; i < sizeof key; ++i) key[i] = static_cast<uint8_t>(0xa0 + i);
+    size_t outLen = 0;
+
+    // Version 1 envelopes for the same bag, recorded before the class table changed.
+    struct V1Blob { uint32_t cls; const char *hex; };
+    const V1Blob v1[] = {
+        {6, "55584b570106000051d3a0245cb3041f2f70230d5bb9b71f267b2a30012ec84db212e48f9a7b263c"},
+        {7, "55584b5701070000c41fd56b49b9104ca19725c05447269ef8700e62a9c6d52fc107ee0244659cd1"},
+        {8, "55584b5701080000e78e59673126350015f442e5e751f322ea1ad8925c8d8e725e788f4823c478b0"},
+        {9, "55584b57010900006043daf5a06fbf9a16182c0f3446830de55693fc1954b1eb872714335fc185bf"},
+        {12, "55584b57010c0000e347ec1ba80a51a47c1f88a413a066b6725c7afee436b4ca612a15e91a337333"},
+    };
+    auto openV1 = [&](kb::KeybagEngine &e) {
+        for (const V1Blob &b : v1) {
+            uint8_t raw[40];
+            for (size_t i = 0; i < sizeof raw; ++i) {
+                const char byteHex[3] = {b.hex[2 * i], b.hex[2 * i + 1], 0};
+                raw[i] = static_cast<uint8_t>(strtoul(byteHex, nullptr, 16));
+            }
+            assert(kb::KeybagEngine::isKeybagBlob(raw, sizeof raw));
+            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) == kb::kStatusSuccess);
+            assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
+        }
+    };
+    openV1(engine);
+
+    uint8_t blobs[13][kb::kWrapMaxBlobBytes];
+    size_t lens[13] = {};
+    for (uint32_t c = 6; c <= 12; ++c) {
+        assert(engine.wrapKey(c, key, sizeof key, blobs[c], sizeof blobs[c], lens[c]) == kb::kStatusSuccess);
+        assert(kb::KeybagEngine::isKeybagBlob(blobs[c], lens[c]));
+    }
+    assert(engine.wrapKey(13, key, sizeof key, out, sizeof out, outLen) == kb::kStatusNotFound);
+    auto expectOpen = [&](kb::KeybagEngine &e, uint32_t c, bool readable) {
+        const int32_t rc = e.unwrapKey(c, blobs[c], lens[c], out, sizeof out, outLen);
+        assert(rc == (readable ? kb::kStatusSuccess : kb::kStatusNotPermitted));
+        if (readable) assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
+        uint8_t tmp[kb::kWrapMaxBlobBytes];
+        size_t tmpLen = 0;
+        assert(e.wrapKey(c, key, sizeof key, tmp, sizeof tmp, tmpLen) == rc);
+    };
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, true);
+
+    // Screen lock: only the WhenUnlocked classes (ak, aku, akpu) close.
+    assert(engine.lock() == kb::kStatusSuccess);
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, c != 6 && c != 9 && c != 12);
+
+    // Restart: everything is closed until the first unlock, then both envelope versions open.
+    kb::KeybagEngine rebooted;
+    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(rebooted, c, false);
+    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusSuccess);
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(rebooted, c, true);
+    openV1(rebooted);
+}
+
 int main() {
     testCryptoVectors();
     testKeybagLifecycle();
+    testKeyClassMapping();
     puts("PASS: crypto vectors (SHA-256, HMAC, PBKDF2, AES-256 FIPS197, RFC3394, BLAKE2b, Argon2id p=1), dual-slot keybag, and passcode policy");
     return 0;
 }
@@ -587,6 +659,16 @@ int main() {
     IOExternalMethodArguments wKb{wInA, 2, wOut, 1, kbBlob, sizeof kbBlob, nullptr, 0, key, sizeof key};
     assert(c->externalMethod(10, &wKb) == kIOReturnSuccess);
     assert(unixnu::aks_keybag::KeybagEngine::isKeybagBlob(kbBlob, wKb.structureOutputSize));
+
+    // secd's ThisDeviceOnly classes (cku=10, dku=11) wrap through sel=10 as well.
+    for (uint64_t cls = 10; cls <= 11; ++cls) {
+        uint64_t wInU[2] = {0, cls};
+        uint8_t blobU[512];
+        IOExternalMethodArguments wU{wInU, 2, wOut, 1, blobU, sizeof blobU, nullptr, 0, key, sizeof key};
+        assert(c->externalMethod(10, &wU) == kIOReturnSuccess && wOut[0] == cls);
+        IOExternalMethodArguments uU{wInU, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, blobU, wU.structureOutputSize};
+        assert(c->externalMethod(11, &uU) == kIOReturnSuccess && memcmp(plain, key, 32) == 0);
+    }
 
     // Lock via sel=8 -> unwrap Class A fails (0xe00002e2), empty unlock sel=9 fails (0xe00002e2).
     uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};

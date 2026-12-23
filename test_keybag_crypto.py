@@ -733,6 +733,17 @@ int main() {
                            reinterpret_cast<uintptr_t>(packedBad), packedBadLen, 0};
     IOExternalMethodArguments vpBad{vpInBad, 5, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(42, &vpBad) == (IOReturn)0xe00002ce);
+    // An ACM handle (in[4] != 0) is not a passcode guess: no failure is recorded.
+    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+    const uint32_t failsBeforeAcm = fails;
+    uint8_t packedAcm[256] = {};
+    size_t packedAcmLen = packVerifyItem(packedAcm, acmHandle, sizeof acmHandle);
+    uint64_t vpInAcm[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
+                           reinterpret_cast<uintptr_t>(packedAcm), packedAcmLen, 1};
+    IOExternalMethodArguments vpAcm{vpInAcm, 5, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(42, &vpAcm) == (IOReturn)0xe00002c7);
+    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+    assert(fails == failsBeforeAcm);
     // Malformed / copyin failure / per-user checks on sel=42.
     test_set_fail_copyin(true);
     assert(c->externalMethod(42, &vpOk) == kIOReturnBadArgument);

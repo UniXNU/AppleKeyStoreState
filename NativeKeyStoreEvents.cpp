@@ -907,6 +907,11 @@ public:
                 rc = kAksNotFound;
                 break;
             }
+            if (args->scalarInput[4] != 0) {
+                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.
+                rc = kAksUnsupported;
+                break;
+            }
             const uint64_t packedAddr = args->scalarInput[2];
             const uint64_t packedLen = args->scalarInput[3];
             if (packedAddr == 0 || packedLen < 4u || packedLen > kMaxPackedVerifyBytes) {

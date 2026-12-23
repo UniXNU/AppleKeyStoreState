@@ -12,6 +12,8 @@
 //     readable even after a passcode is enabled.
 //   - Lock-free KDF preparation (Argon2id v1.3 primary, PBKDF2-HMAC-SHA-256 fallback) so locks
 //     are never held during slow key derivation.
+//   - One passcode for the device, or one per user (slot version 2): every entry wraps the same master key, so a change of one
+//     user's passcode touches neither the other users nor any keychain item.
 //   - Strict backoff schedule (1-4: 0s, 5: 60s, 6: 300s, 7-8: 900s, 9+: 3600s); never wipes data.
 //   - Bag wrap/unwrap never returns 0xe007c008 (reserved strictly for passcode backoff).
 #pragma once
@@ -31,6 +33,7 @@ constexpr int32_t kStatusNoSpace = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kStatusBadArgument = static_cast<int32_t>(0xe00002c2);
 constexpr int32_t kStatusUnsupported = static_cast<int32_t>(0xe00002c7);
 constexpr int32_t kStatusWrongPasscode = static_cast<int32_t>(0xe00002ce);  // kIOReturnNotReadable
+constexpr int32_t kStatusNotReady = static_cast<int32_t>(0xe00002d8);       // the version 1 slot is still kept
 constexpr int32_t kStatusNotPermitted = static_cast<int32_t>(0xe00002e2);   // locked / dual-slot corrupt
 constexpr int32_t kStatusNotFound = static_cast<int32_t>(0xe00002f0);       // missing class / no passcode
 constexpr int32_t kStatusBlocked = static_cast<int32_t>(0xe007c008u);       // backoff active (passcode ops only)
@@ -65,11 +68,18 @@ constexpr uint32_t kKeyClassAkpu = 12u;
 
 // Disk slot geometry (2 x 4 KiB = 8 KiB).
 constexpr uint32_t kSlotMagic = 0x424b5855u;  // 'UXKB' LE
-constexpr uint32_t kSlotVersion = 1u;
+constexpr uint32_t kSlotVersion = 1u;       // one passcode for the device
+constexpr uint32_t kSlotVersionUsers = 2u;  // a table of passcode entries
 constexpr size_t kSlotSize = 4096u;
 constexpr size_t kDualSlotBytes = kSlotSize * 2u;
 constexpr uint32_t kSlotFlagHasPasscode = 0x1u;
 constexpr uint32_t kSlotFlagHasOwnership = 0x2u;
+
+// The device passcode of version 1. In version 2 it answers for the users who have no entry of their own.
+constexpr uint32_t kUidShared = 0xffffffffu;
+constexpr uint32_t kMaxEntries = 12u;
+constexpr uint32_t kEntryUsed = 0x1u;
+constexpr uint32_t kEntryPending = 0x2u;  // a new passcode whose first use retires the user's old one
 
 // KDF identifiers stored in on-disk slot.
 constexpr uint32_t kKdfNone = 0u;
@@ -171,41 +181,117 @@ struct SlotOffsets {
     static constexpr size_t kWrappedMaster = 80;   // 40 B
     static constexpr size_t kWrappedClass = 120;   // 5 * 40 = 200 B
     static constexpr size_t kOwnershipTag = 320;   // 32 B
+    // Version 2 leaves bytes 24..119 (the passcode fields above) zero and holds kMaxEntries entries here.
+    static constexpr size_t kEntries = 512;
+    static constexpr size_t kEntryStride = 128;
+    static constexpr size_t kEntryUid = 0;
+    static constexpr size_t kEntryFlags = 4;
+    static constexpr size_t kEntryKdfId = 8;
+    static constexpr size_t kEntryKdfPasses = 12;
+    static constexpr size_t kEntryKdfMemKiB = 16;
+    static constexpr size_t kEntryPbkdf2Iters = 20;
+    static constexpr size_t kEntryFailedAttempts = 24;
+    static constexpr size_t kEntrySalt = 32;           // 32 B
+    static constexpr size_t kEntryWrappedMaster = 64;  // 40 B
     static constexpr size_t kDigestOffset = kSlotSize - 32u;  // 4064..4095
+};
+
+struct PasscodeEntry {
+    uint32_t uid = 0;
+    uint32_t flags = 0;
+    KdfParams kdf{kKdfNone, 0, 0, 0};
+    uint32_t failedAttempts = 0;
+    uint64_t blockedUntilSec = 0;  // uptime, not stored
+    uint8_t salt[kSaltBytes] = {};
+    uint8_t wrappedMaster[kWrappedKeyBytes] = {};
 };
 
 struct SlotImage {
     uint32_t flags = 0;
-    uint32_t kdfId = kKdfNone;
     uint64_t generation = 0;
-    uint32_t kdfPasses = 0;
-    uint32_t kdfMemKiB = 0;
-    uint32_t pbkdf2Iters = 0;
-    uint32_t failedAttempts = 0;
-    uint8_t salt[kSaltBytes] = {};
-    uint8_t wrappedMaster[kWrappedKeyBytes] = {};
+    uint8_t wrappedMaster[kWrappedKeyBytes] = {};  // under the device key; unused once a passcode is set
     uint8_t wrappedClass[kNumClasses][kWrappedKeyBytes] = {};
     uint8_t ownershipTag[kVerifierBytes] = {};
+    PasscodeEntry entries[kMaxEntries];
+
+    PasscodeEntry *find(uint32_t uid, bool pending) {
+        for (PasscodeEntry &e : entries) {
+            if ((e.flags & kEntryUsed) && e.uid == uid && ((e.flags & kEntryPending) != 0u) == pending) return &e;
+        }
+        return nullptr;
+    }
+    const PasscodeEntry *find(uint32_t uid, bool pending) const { return const_cast<SlotImage *>(this)->find(uid, pending); }
+
+    PasscodeEntry *add(uint32_t uid, bool pending) {
+        for (PasscodeEntry &e : entries) {
+            if (e.flags & kEntryUsed) continue;
+            e = PasscodeEntry{};
+            e.uid = uid;
+            e.flags = kEntryUsed | (pending ? kEntryPending : 0u);
+            return &e;
+        }
+        return nullptr;
+    }
+
+    // The last free entry is kept for a change of passcode, which every user must stay able to make.
+    PasscodeEntry *addUser(uint32_t uid) {
+        uint32_t unused = 0;
+        for (const PasscodeEntry &e : entries) unused += (e.flags & kEntryUsed) ? 0u : 1u;
+        return unused > 1u ? add(uid, false) : nullptr;
+    }
+
+    static void drop(PasscodeEntry *e) {
+        if (e) aks_crypto::wipeMemory(e, sizeof *e);
+    }
+
+    // Only the device passcode, or none: version 1 holds that, and drivers without user passcodes can read it.
+    bool perUser() const {
+        for (const PasscodeEntry &e : entries) {
+            if ((e.flags & kEntryUsed) && (e.uid != kUidShared || (e.flags & kEntryPending))) return true;
+        }
+        return false;
+    }
 
     void clear() {
         aks_crypto::wipeMemory(this, sizeof *this);
     }
 
     void encode(uint8_t out[kSlotSize]) const {
+        const bool users = perUser();
+        const PasscodeEntry *device = find(kUidShared, false);
         memset(out, 0, kSlotSize);
         aks_crypto::storeLe32(out + SlotOffsets::kMagic, kSlotMagic);
-        aks_crypto::storeLe32(out + SlotOffsets::kVersion, kSlotVersion);
+        aks_crypto::storeLe32(out + SlotOffsets::kVersion, users ? kSlotVersionUsers : kSlotVersion);
         aks_crypto::storeLe32(out + SlotOffsets::kFlags, flags);
-        aks_crypto::storeLe32(out + SlotOffsets::kKdfId, kdfId);
         aks_crypto::storeLe64(out + SlotOffsets::kGeneration, generation);
-        aks_crypto::storeLe32(out + SlotOffsets::kKdfPasses, kdfPasses);
-        aks_crypto::storeLe32(out + SlotOffsets::kKdfMemKiB, kdfMemKiB);
-        aks_crypto::storeLe32(out + SlotOffsets::kPbkdf2Iters, pbkdf2Iters);
-        aks_crypto::storeLe32(out + SlotOffsets::kFailedAttempts, failedAttempts);
-        memcpy(out + SlotOffsets::kSalt, salt, kSaltBytes);
-        memcpy(out + SlotOffsets::kWrappedMaster, wrappedMaster, kWrappedKeyBytes);
         memcpy(out + SlotOffsets::kWrappedClass, wrappedClass, sizeof wrappedClass);
         memcpy(out + SlotOffsets::kOwnershipTag, ownershipTag, kVerifierBytes);
+        if (users) {
+            for (uint32_t i = 0; i < kMaxEntries; ++i) {
+                const PasscodeEntry &e = entries[i];
+                uint8_t *at = out + SlotOffsets::kEntries + i * SlotOffsets::kEntryStride;
+                if (!(e.flags & kEntryUsed)) continue;
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryUid, e.uid);
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryFlags, e.flags);
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryKdfId, e.kdf.id);
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryKdfPasses, e.kdf.passes);
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryKdfMemKiB, e.kdf.memKiB);
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryPbkdf2Iters, e.kdf.pbkdf2Iters);
+                aks_crypto::storeLe32(at + SlotOffsets::kEntryFailedAttempts, e.failedAttempts);
+                memcpy(at + SlotOffsets::kEntrySalt, e.salt, kSaltBytes);
+                memcpy(at + SlotOffsets::kEntryWrappedMaster, e.wrappedMaster, kWrappedKeyBytes);
+            }
+        } else if (device) {
+            aks_crypto::storeLe32(out + SlotOffsets::kKdfId, device->kdf.id);
+            aks_crypto::storeLe32(out + SlotOffsets::kKdfPasses, device->kdf.passes);
+            aks_crypto::storeLe32(out + SlotOffsets::kKdfMemKiB, device->kdf.memKiB);
+            aks_crypto::storeLe32(out + SlotOffsets::kPbkdf2Iters, device->kdf.pbkdf2Iters);
+            aks_crypto::storeLe32(out + SlotOffsets::kFailedAttempts, device->failedAttempts);
+            memcpy(out + SlotOffsets::kSalt, device->salt, kSaltBytes);
+            memcpy(out + SlotOffsets::kWrappedMaster, device->wrappedMaster, kWrappedKeyBytes);
+        } else {
+            memcpy(out + SlotOffsets::kWrappedMaster, wrappedMaster, kWrappedKeyBytes);
+        }
         uint8_t digest[32];
         aks_crypto::sha256(out, SlotOffsets::kDigestOffset, digest);
         memcpy(out + SlotOffsets::kDigestOffset, digest, 32);
@@ -221,19 +307,42 @@ struct SlotImage {
         aks_crypto::wipeMemory(digest, sizeof digest);
         if (!digestOk) return false;
         if (aks_crypto::loadLe32(in + SlotOffsets::kMagic) != kSlotMagic) return false;
-        if (aks_crypto::loadLe32(in + SlotOffsets::kVersion) != kSlotVersion) return false;
+        const uint32_t version = aks_crypto::loadLe32(in + SlotOffsets::kVersion);
+        if (version != kSlotVersion && version != kSlotVersionUsers) return false;
         flags = aks_crypto::loadLe32(in + SlotOffsets::kFlags);
-        kdfId = aks_crypto::loadLe32(in + SlotOffsets::kKdfId);
         generation = aks_crypto::loadLe64(in + SlotOffsets::kGeneration);
-        kdfPasses = aks_crypto::loadLe32(in + SlotOffsets::kKdfPasses);
-        kdfMemKiB = aks_crypto::loadLe32(in + SlotOffsets::kKdfMemKiB);
-        pbkdf2Iters = aks_crypto::loadLe32(in + SlotOffsets::kPbkdf2Iters);
-        failedAttempts = aks_crypto::loadLe32(in + SlotOffsets::kFailedAttempts);
         if (generation == 0u) return false;
-        memcpy(salt, in + SlotOffsets::kSalt, kSaltBytes);
-        memcpy(wrappedMaster, in + SlotOffsets::kWrappedMaster, kWrappedKeyBytes);
         memcpy(wrappedClass, in + SlotOffsets::kWrappedClass, sizeof wrappedClass);
         memcpy(ownershipTag, in + SlotOffsets::kOwnershipTag, kVerifierBytes);
+        if (version == kSlotVersionUsers) {
+            for (uint32_t i = 0; i < kMaxEntries; ++i) {
+                const uint8_t *at = in + SlotOffsets::kEntries + i * SlotOffsets::kEntryStride;
+                PasscodeEntry &e = entries[i];
+                e.flags = aks_crypto::loadLe32(at + SlotOffsets::kEntryFlags);
+                if (!(e.flags & kEntryUsed)) continue;
+                e.uid = aks_crypto::loadLe32(at + SlotOffsets::kEntryUid);
+                e.kdf.id = aks_crypto::loadLe32(at + SlotOffsets::kEntryKdfId);
+                e.kdf.passes = aks_crypto::loadLe32(at + SlotOffsets::kEntryKdfPasses);
+                e.kdf.memKiB = aks_crypto::loadLe32(at + SlotOffsets::kEntryKdfMemKiB);
+                e.kdf.pbkdf2Iters = aks_crypto::loadLe32(at + SlotOffsets::kEntryPbkdf2Iters);
+                e.failedAttempts = aks_crypto::loadLe32(at + SlotOffsets::kEntryFailedAttempts);
+                memcpy(e.salt, at + SlotOffsets::kEntrySalt, kSaltBytes);
+                memcpy(e.wrappedMaster, at + SlotOffsets::kEntryWrappedMaster, kWrappedKeyBytes);
+            }
+            return (flags & kSlotFlagHasPasscode) && perUser();
+        }
+        if (!(flags & kSlotFlagHasPasscode)) {
+            memcpy(wrappedMaster, in + SlotOffsets::kWrappedMaster, kWrappedKeyBytes);
+            return true;
+        }
+        PasscodeEntry &device = *add(kUidShared, false);
+        device.kdf.id = aks_crypto::loadLe32(in + SlotOffsets::kKdfId);
+        device.kdf.passes = aks_crypto::loadLe32(in + SlotOffsets::kKdfPasses);
+        device.kdf.memKiB = aks_crypto::loadLe32(in + SlotOffsets::kKdfMemKiB);
+        device.kdf.pbkdf2Iters = aks_crypto::loadLe32(in + SlotOffsets::kPbkdf2Iters);
+        device.failedAttempts = aks_crypto::loadLe32(in + SlotOffsets::kFailedAttempts);
+        memcpy(device.salt, in + SlotOffsets::kSalt, kSaltBytes);
+        memcpy(device.wrappedMaster, in + SlotOffsets::kWrappedMaster, kWrappedKeyBytes);
         return true;
     }
 };
@@ -264,9 +373,10 @@ class KeybagEngine {
     bool classLoaded_[kNumClasses] = {};
     uint32_t activeSlot_ = 0;
     uint64_t generation_ = 0;
-    uint32_t failedAttempts_ = 0;
-    uint64_t blockedUntilSec_ = 0;
+    bool usersFromDisk_ = false;  // the bag was read in version 2, not converted since
+    bool keepsVersion1_ = false;  // the other slot is the version 1 bag from before the conversion
     SlotImage slot_ = {};
+    uint8_t raw_[kSlotSize] = {};  // not on the stack: the file system runs below storeLocked()
     uint8_t masterKey_[kKeyBytes] = {};
     uint8_t classKey_[kNumClasses][kKeyBytes] = {};
 
@@ -335,13 +445,123 @@ class KeybagEngine {
         return classLoaded_[idx] && !(locked_ && rawClass == 2u);
     }
 
-    bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
+    // Writes `next` as the new state, and only then makes it the current one. The version 1 slot from before a conversion is left
+    // alone while it is kept, which costs nothing: a torn write falls back to it.
+    bool storeLocked(const KeybagCallbacks &cb, SlotImage &next) {
         if (!cb.writeSlot) return false;
-        targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);
-        uint8_t raw[kSlotSize];
-        next.encode(raw);
-        const bool ok = cb.writeSlot(cb.ctx, targetSlot, raw);
-        aks_crypto::wipeMemory(raw, sizeof raw);
+        const uint32_t target = (generation_ == 0u) ? 0u : keepsVersion1_ ? activeSlot_ : (1u - activeSlot_);
+        next.generation = generation_ + 1u;
+        next.encode(raw_);
+        const bool ok = cb.writeSlot(cb.ctx, target, raw_);
+        if (!ok) return false;
+        if (next.perUser() && !slot_.perUser() && generation_ != 0u) {
+            keepsVersion1_ = true;
+            usersFromDisk_ = false;
+        } else if (!next.perUser()) {
+            keepsVersion1_ = false;
+        }
+        slot_ = next;
+        activeSlot_ = target;
+        generation_ = next.generation;
+        return true;
+    }
+
+    // The entry whose passcode `uid` has to give: their own, or the device's while they have none.
+    const PasscodeEntry *answering(uint32_t uid) const {
+        const PasscodeEntry *own = slot_.find(uid, false);
+        return own ? own : slot_.find(kUidShared, false);
+    }
+
+    struct Match {
+        uint32_t uid = kUidShared;
+        bool pending = false;
+    };
+
+    // Unwraps the master key with the passcode of `uid`. `pendingKey` is the same passcode derived for that user's pending entry.
+    int32_t openMasterLocked(uint32_t uid, const PreparedKey &key, const PreparedKey *pendingKey, const KeybagCallbacks &cb,
+                             uint8_t master[kKeyBytes], Match &match) {
+        const PasscodeEntry *entry = answering(uid);
+        if (!entry) return kStatusNotFound;
+        match.uid = entry->uid;
+        if (blockedRemainingSec(cb, uid) > 0u) return kStatusBlocked;
+        // Each key goes with the entry that has its salt: another caller may have made the pending entry the current one meanwhile.
+        const PasscodeEntry *const pendingEntry = slot_.find(entry->uid, true);
+        const struct { const PasscodeEntry *entry; const PreparedKey *key; } tries[] = {
+            {pendingEntry, pendingKey}, {entry, pendingKey}, {entry, &key}};
+        bool tried = false;
+        for (const auto &t : tries) {
+            // A key derived for an entry that was replaced meanwhile is no guess at the present one.
+            if (!t.entry || !t.key || !t.key->valid || t.key->kdfId != t.entry->kdf.id ||
+                !aks_crypto::ctEqual(t.key->salt, t.entry->salt, kSaltBytes)) continue;
+            tried = true;
+            uint8_t compositeKek[kKeyBytes];
+            if (!deriveCompositeKek(cb, t.key->kek, compositeKek)) return kStatusError;
+            const bool ok = aks_crypto::aes256KeyUnwrap(compositeKek, t.entry->wrappedMaster, kWrappedKeyBytes, master);
+            aks_crypto::wipeMemory(compositeKek, sizeof compositeKek);
+            if (ok) {
+                match.pending = (t.entry->flags & kEntryPending) != 0u;
+                return kStatusSuccess;
+            }
+        }
+        aks_crypto::wipeMemory(master, kKeyBytes);
+        if (!tried) return kStatusWrongPasscode;
+        recordFailureLocked(match.uid, cb);
+        return blockedRemainingSec(cb, uid) > 0u ? kStatusBlocked : kStatusWrongPasscode;
+    }
+
+    // The matched passcode is the user's passcode from now on, without a record of failures.
+    static bool acceptMatch(SlotImage &image, const Match &match) {
+        PasscodeEntry *current = image.find(match.uid, false);
+        if (match.pending) {
+            PasscodeEntry *pending = image.find(match.uid, true);
+            SlotImage::drop(current);
+            pending->flags &= ~kEntryPending;
+            pending->failedAttempts = 0u;
+            return true;
+        }
+        const bool changed = current->failedAttempts != 0u || current->blockedUntilSec != 0u;
+        current->failedAttempts = 0u;
+        current->blockedUntilSec = 0u;
+        return changed;
+    }
+
+    // After a correct passcode: retires what it replaces, gives a user of the device passcode an entry of their own, and lets go of
+    // the version 1 slot once a bag that was read in version 2 has been opened. A failed write leaves the rest for the next time, but
+    // not the version 1 slot: it may be damaged already, and the next write must not go over the only good one.
+    void settleLocked(uint32_t uid, const Match &match, const KeybagCallbacks &cb) {
+        SlotImage next = slot_;
+        bool changed = acceptMatch(next, match);
+        if (match.uid != uid) {
+            if (PasscodeEntry *own = next.addUser(uid)) {
+                const uint32_t ownUid = own->uid, ownFlags = own->flags;
+                *own = *next.find(match.uid, false);
+                own->uid = ownUid;
+                own->flags = ownFlags;
+                changed = true;
+            }
+        }
+        const bool release = keepsVersion1_ && usersFromDisk_ && match.uid != kUidShared;
+        if (changed || release) {
+            if (release) keepsVersion1_ = false;
+            if (storeLocked(cb, next)) {
+                // Twice, so that the other slot does not keep the retired passcode's wrapping.
+                if (match.pending) (void)storeLocked(cb, next);
+            } else if (!match.pending) {
+                (void)acceptMatch(slot_, match);
+            }
+        }
+        next.clear();
+    }
+
+    static bool wrapMaster(const KeybagCallbacks &cb, const PreparedKey &key, const uint8_t master[kKeyBytes], PasscodeEntry &entry) {
+        uint8_t compositeKek[kKeyBytes];
+        if (!deriveCompositeKek(cb, key.kek, compositeKek)) return false;
+        entry.kdf = {key.kdfId, key.passes, key.memKiB, key.pbkdf2Iters};
+        entry.failedAttempts = 0u;
+        entry.blockedUntilSec = 0u;
+        memcpy(entry.salt, key.salt, kSaltBytes);
+        const bool ok = aks_crypto::aes256KeyWrap(compositeKek, master, kKeyBytes, entry.wrappedMaster);
+        aks_crypto::wipeMemory(compositeKek, sizeof compositeKek);
         return ok;
     }
 
@@ -408,8 +628,8 @@ public:
         unlockedSinceBoot_ = true;
         activeSlot_ = 0u;
         generation_ = 0u;
-        failedAttempts_ = 0u;
-        blockedUntilSec_ = 0u;
+        usersFromDisk_ = false;
+        keepsVersion1_ = false;
 
         const bool empty0 = (!slot0Raw || isAllZero(slot0Raw, kSlotSize));
         const bool empty1 = (!slot1Raw || isAllZero(slot1Raw, kSlotSize));
@@ -436,15 +656,16 @@ public:
             slot_ = s1;
             activeSlot_ = 1u;
         }
+        usersFromDisk_ = slot_.perUser();
+        keepsVersion1_ = usersFromDisk_ && (activeSlot_ == 0u ? ok1 && !s1.perUser() : ok0 && !s0.perUser());
         s0.clear();
         s1.clear();
 
         generation_ = slot_.generation;
         hasPasscode_ = (slot_.flags & kSlotFlagHasPasscode) != 0u;
         hasOwnership_ = (slot_.flags & kSlotFlagHasOwnership) != 0u;
-        failedAttempts_ = slot_.failedAttempts;
         // Not a stored deadline: the clock is uptime, so one recorded before a restart could block for hours or not at all.
-        startBackoffLocked(cb);
+        for (PasscodeEntry &e : slot_.entries) startBackoff(e, cb);
         initialized_ = true;
 
         if (!hasPasscode_) {
@@ -485,9 +706,6 @@ public:
             }
         }
         SlotImage next;
-        next.flags = 0u;
-        next.kdfId = kKdfNone;
-        next.generation = generation_ + 1u;
         uint8_t kek[kKeyBytes];
         deriveKekFromDevice(cb, kek);
         bool ok = aks_crypto::aes256KeyWrap(kek, newMaster, kKeyBytes, next.wrappedMaster);
@@ -495,16 +713,12 @@ public:
             ok = aks_crypto::aes256KeyWrap(newMaster, newClass[i], kKeyBytes, next.wrappedClass[i]);
         }
         aks_crypto::wipeMemory(kek, sizeof kek);
-        uint32_t target = 0;
-        if (!ok || !persistLocked(cb, next, target)) {
+        if (!ok || !storeLocked(cb, next)) {
             aks_crypto::wipeMemory(newMaster, sizeof newMaster);
             aks_crypto::wipeMemory(newClass, sizeof newClass);
             next.clear();
             return kStatusError;
         }
-        slot_ = next;
-        activeSlot_ = target;
-        generation_ = next.generation;
         memcpy(masterKey_, newMaster, kKeyBytes);
         memcpy(classKey_, newClass, sizeof newClass);
         for (uint32_t i = 0; i < kNumClasses; ++i) classLoaded_[i] = true;
@@ -513,8 +727,6 @@ public:
         corrupted_ = false;
         locked_ = false;
         unlockedSinceBoot_ = true;
-        failedAttempts_ = 0u;
-        blockedUntilSec_ = 0u;
         initialized_ = true;
         aks_crypto::wipeMemory(newMaster, sizeof newMaster);
         aks_crypto::wipeMemory(newClass, sizeof newClass);
@@ -541,8 +753,8 @@ public:
         unlockedSinceBoot_ = true;
         activeSlot_ = 0u;
         generation_ = 0u;
-        failedAttempts_ = 0u;
-        blockedUntilSec_ = 0u;
+        usersFromDisk_ = false;
+        keepsVersion1_ = false;
         return kStatusSuccess;
     }
 
@@ -552,15 +764,45 @@ public:
     bool hasOwnership() const { return hasOwnership_; }
     bool isLocked() const { return locked_; }
     bool unlockedSinceBoot() const { return unlockedSinceBoot_; }
-    uint32_t failedAttempts() const { return failedAttempts_; }
+    bool hasUsers() const { return slot_.perUser(); }
+    bool keepsVersion1() const { return keepsVersion1_; }
+    bool hasOwnPasscode(uint32_t uid) const { return slot_.find(uid, false) != nullptr; }
+    bool hasPasscodeEntry(uint32_t uid, bool pending = false) const { return passcodeEntry(uid, pending) != nullptr; }
+    uint32_t failedAttempts(uint32_t uid) const {
+        const PasscodeEntry *e = answering(uid);
+        return e ? e->failedAttempts : 0u;
+    }
+    // The most of any user.
+    uint32_t failedAttempts() const {
+        uint32_t most = 0u;
+        for (const PasscodeEntry &e : slot_.entries) if (e.failedAttempts > most) most = e.failedAttempts;
+        return most;
+    }
+    // Lists the users with a passcode (kUidShared for the device's); bit i of pendingMask is set when user i has a pending one.
+    size_t listUsers(uint32_t *uids, size_t capacity, uint32_t &pendingMask) const {
+        size_t n = 0;
+        pendingMask = 0u;
+        for (const PasscodeEntry &e : slot_.entries) {
+            if (!(e.flags & kEntryUsed) || (e.flags & kEntryPending) || n >= capacity) continue;
+            if (slot_.find(e.uid, true)) pendingMask |= 1u << n;
+            uids[n++] = e.uid;
+        }
+        return n;
+    }
     uint64_t generation() const { return generation_; }
 
+    uint32_t blockedRemainingSec(const KeybagCallbacks &cb, uint32_t uid) const {
+        const PasscodeEntry *e = answering(uid);
+        return e ? remainingSec(*e, cb) : 0u;
+    }
+    // The longest wait of any user.
     uint32_t blockedRemainingSec(const KeybagCallbacks &cb) const {
-        if (!cb.nowSeconds || blockedUntilSec_ == 0u) return 0u;
-        const uint64_t now = cb.nowSeconds(cb.ctx);
-        if (now >= blockedUntilSec_) return 0u;
-        const uint64_t diff = blockedUntilSec_ - now;
-        return diff > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(diff);
+        uint32_t most = 0u;
+        for (const PasscodeEntry &e : slot_.entries) {
+            const uint32_t left = remainingSec(e, cb);
+            if (left > most) most = left;
+        }
+        return most;
     }
 
     uint32_t stateFlags() const {
@@ -577,18 +819,16 @@ public:
         return kLockUnlocked;
     }
 
-    KdfParams activeKdfParams() const {
-        KdfParams p;
-        if (hasPasscode_ && slot_.kdfId != kKdfNone) {
-            p.id = slot_.kdfId;
-            p.passes = slot_.kdfPasses;
-            p.memKiB = slot_.kdfMemKiB;
-            p.pbkdf2Iters = slot_.pbkdf2Iters;
-        }
-        return p;
+    KdfParams activeKdfParams(uint32_t uid = kUidShared, bool pending = false) const {
+        const PasscodeEntry *e = passcodeEntry(uid, pending);
+        return e ? e->kdf : KdfParams{};
     }
 
-    const uint8_t *activeSalt() const { return slot_.salt; }
+    const uint8_t *activeSalt(uint32_t uid = kUidShared, bool pending = false) const {
+        static const uint8_t none[kSaltBytes] = {};
+        const PasscodeEntry *e = passcodeEntry(uid, pending);
+        return e ? e->salt : none;
+    }
 
     int32_t lock() {
         if (!initialized_) return kStatusNotPermitted;
@@ -600,30 +840,18 @@ public:
     }
 
     // Unlocks keybag using a pre-derived passcode key (lock-free KDF path).
-    int32_t unlockWithPrepared(const PreparedKey &key, const KeybagCallbacks &cb) {
+    int32_t unlockWithPrepared(const PreparedKey &key, const KeybagCallbacks &cb, uint32_t uid = kUidShared,
+                               const PreparedKey *pendingKey = nullptr) {
         if (!initialized_ || corrupted_) return kStatusNotPermitted;
         if (!hasPasscode_) {
             locked_ = false;
             unlockedSinceBoot_ = true;
             return kStatusSuccess;
         }
-        if (blockedRemainingSec(cb) > 0u) return kStatusBlocked;
-        if (!key.valid || key.kdfId != slot_.kdfId ||
-            !aks_crypto::ctEqual(key.salt, slot_.salt, kSaltBytes)) {
-            return kStatusWrongPasscode;
-        }
-        uint8_t compositeKek[kKeyBytes];
-        if (!deriveCompositeKek(cb, key.kek, compositeKek)) return kStatusError;
-
         uint8_t candidateMaster[kKeyBytes];
-        const bool ok = aks_crypto::aes256KeyUnwrap(compositeKek, slot_.wrappedMaster,
-                                                    kWrappedKeyBytes, candidateMaster);
-        aks_crypto::wipeMemory(compositeKek, sizeof compositeKek);
-        if (!ok) {
-            aks_crypto::wipeMemory(candidateMaster, sizeof candidateMaster);
-            recordFailureLocked(cb);
-            return blockedRemainingSec(cb) > 0u ? kStatusBlocked : kStatusWrongPasscode;
-        }
+        Match match;
+        const int32_t rc = openMasterLocked(uid, key, pendingKey, cb, candidateMaster, match);
+        if (rc != kStatusSuccess) return rc;
 
         // Unwrap all class keys using the verified master key.
         uint8_t candidateClass[kNumClasses][kKeyBytes];
@@ -643,61 +871,94 @@ public:
 
         locked_ = false;
         unlockedSinceBoot_ = true;
-        if (failedAttempts_ != 0u || blockedUntilSec_ != 0u) {
-            SlotImage next = slot_;
-            next.generation = generation_ + 1u;
-            next.failedAttempts = 0u;
-            uint32_t target = 0;
-            if (persistLocked(cb, next, target)) {
-                slot_ = next;
-                activeSlot_ = target;
-                generation_ = next.generation;
-            }
-            next.clear();
-            failedAttempts_ = 0u;
-            blockedUntilSec_ = 0u;
-        }
+        settleLocked(uid, match, cb);
         return kStatusSuccess;
     }
 
     // Verifies a passcode without altering the locked/unlocked state (supports ACM / OpenDirectory).
-    int32_t verifyWithPrepared(const PreparedKey &key, const KeybagCallbacks &cb) {
+    int32_t verifyWithPrepared(const PreparedKey &key, const KeybagCallbacks &cb, uint32_t uid = kUidShared,
+                               const PreparedKey *pendingKey = nullptr) {
         if (!initialized_ || corrupted_) return kStatusNotPermitted;
         if (!hasPasscode_) return kStatusNotFound;
-        if (blockedRemainingSec(cb) > 0u) return kStatusBlocked;
-        if (!key.valid || key.kdfId != slot_.kdfId ||
-            !aks_crypto::ctEqual(key.salt, slot_.salt, kSaltBytes)) {
-            return kStatusWrongPasscode;
-        }
-        uint8_t compositeKek[kKeyBytes];
-        if (!deriveCompositeKek(cb, key.kek, compositeKek)) return kStatusError;
-        uint8_t tmp[kKeyBytes];
-        const bool ok = aks_crypto::aes256KeyUnwrap(compositeKek, slot_.wrappedMaster,
-                                                    kWrappedKeyBytes, tmp);
-        aks_crypto::wipeMemory(compositeKek, sizeof compositeKek);
-        aks_crypto::wipeMemory(tmp, sizeof tmp);
-        if (!ok) {
-            recordFailureLocked(cb);
-            return blockedRemainingSec(cb) > 0u ? kStatusBlocked : kStatusWrongPasscode;
-        }
-        if (failedAttempts_ != 0u || blockedUntilSec_ != 0u) {
-            SlotImage next = slot_;
-            next.generation = generation_ + 1u;
-            next.failedAttempts = 0u;
-            uint32_t target = 0;
-            if (persistLocked(cb, next, target)) {
-                slot_ = next;
-                activeSlot_ = target;
-                generation_ = next.generation;
-            }
-            next.clear();
-            failedAttempts_ = 0u;
-            blockedUntilSec_ = 0u;
-        }
-        return kStatusSuccess;
+        uint8_t master[kKeyBytes];
+        Match match;
+        const int32_t rc = openMasterLocked(uid, key, pendingKey, cb, master, match);
+        aks_crypto::wipeMemory(master, sizeof master);
+        if (rc == kStatusSuccess) settleLocked(uid, match, cb);
+        return rc;
     }
 
-    // Two-phase secret change: verifies oldPrepared (required when hasPasscode_), wraps the existing
+    // Changes the passcode of `uid`, or adds a user when `authUid` is someone else. A change is added beside the present passcode:
+    // both work until the new one is used, so the account's own password can change in between and either outcome still opens the bag.
+    int32_t setUserPasscode(uint32_t authUid, const PreparedKey &authKey, const PreparedKey *authPendingKey,
+                            uint32_t uid, const PreparedKey &newKey, const KeybagCallbacks &cb) {
+        if (!initialized_ || corrupted_) return kStatusNotPermitted;
+        if (uid == kUidShared || !newKey.valid || !cb.deviceKey || !cb.writeSlot) return kStatusBadArgument;
+        if (!hasPasscode_) return kStatusNotFound;
+        const bool change = uid == authUid;
+        // The version 1 slot, which a conversion leaves behind, would go on accepting the old passcode.
+        if (change && (keepsVersion1_ || !slot_.perUser())) return kStatusNotReady;
+        // Whoever knows one user's passcode may let another user in, not take over their entry.
+        if (!change && slot_.find(uid, false)) return kStatusNotPermitted;
+
+        uint8_t master[kKeyBytes];
+        Match match;
+        int32_t rc = openMasterLocked(authUid, authKey, authPendingKey, cb, master, match);
+        if (rc != kStatusSuccess) return rc;
+        SlotImage next = slot_;
+        (void)acceptMatch(next, match);
+        PasscodeEntry *entry = nullptr;
+        if (!change || next.find(uid, false)) {
+            if (change) SlotImage::drop(next.find(uid, true));
+            entry = change ? next.add(uid, true) : next.addUser(uid);
+        } else if (PasscodeEntry *own = next.add(uid, false)) {
+            const uint32_t ownFlags = own->flags;
+            *own = *next.find(match.uid, false);
+            own->uid = uid;
+            own->flags = ownFlags;
+            entry = next.add(uid, true);
+        }
+        if (!entry) {
+            rc = kStatusNoSpace;
+        } else if (!wrapMaster(cb, newKey, master, *entry) || !storeLocked(cb, next)) {
+            rc = kStatusError;
+        } else if (match.pending) {
+            (void)storeLocked(cb, next);  // the other slot still has the passcode that this use of the pending one retires
+        }
+        aks_crypto::wipeMemory(master, sizeof master);
+        next.clear();
+        return rc;
+    }
+
+    // Takes a user's passcode away (kUidShared for the device's). The passcode that allows it must be another one.
+    int32_t removeUserPasscode(uint32_t authUid, const PreparedKey &authKey, const PreparedKey *authPendingKey,
+                               uint32_t uid, const KeybagCallbacks &cb) {
+        if (!initialized_ || corrupted_) return kStatusNotPermitted;
+        if (!hasPasscode_) return kStatusNotFound;
+        const PasscodeEntry *auth = answering(authUid);
+        if (uid == authUid || (auth && auth->uid == uid)) return kStatusBadArgument;
+        if (!slot_.find(uid, false)) return kStatusNotFound;
+        if (uid == kUidShared && keepsVersion1_) return kStatusNotReady;
+        uint8_t master[kKeyBytes];
+        Match match;
+        int32_t rc = openMasterLocked(authUid, authKey, authPendingKey, cb, master, match);
+        aks_crypto::wipeMemory(master, sizeof master);
+        if (rc != kStatusSuccess) return rc;
+        SlotImage next = slot_;
+        (void)acceptMatch(next, match);
+        SlotImage::drop(next.find(uid, false));
+        SlotImage::drop(next.find(uid, true));
+        // Twice, so that the other slot does not keep it.
+        if (!storeLocked(cb, next)) {
+            rc = kStatusError;
+        } else if (!keepsVersion1_) {
+            (void)storeLocked(cb, next);
+        }
+        next.clear();
+        return rc;
+    }
+
+    // Two-phase secret change of the device passcode: verifies oldPrepared (required when hasPasscode_), wraps the existing
     // master key under newPrepared (preserving all class keys & wrapped keychain blobs!), persists
     // atomically to the alternate slot, and commits in memory only after durable write succeeds.
     int32_t commitPasscodeChange(const PreparedKey *oldPrepared,
@@ -706,22 +967,15 @@ public:
         if (!initialized_ || corrupted_) return kStatusNotPermitted;
         if (!newPrepared.valid || !cb.deviceKey || !cb.writeSlot) return kStatusBadArgument;
         if (hasPasscode_) {
-            if (blockedRemainingSec(cb) > 0u) return kStatusBlocked;
-            if (!oldPrepared || !oldPrepared->valid || oldPrepared->kdfId != slot_.kdfId ||
-                !aks_crypto::ctEqual(oldPrepared->salt, slot_.salt, kSaltBytes)) {
-                recordFailureLocked(cb);
-                return blockedRemainingSec(cb) > 0u ? kStatusBlocked : kStatusWrongPasscode;
-            }
-            uint8_t oldComposite[kKeyBytes];
-            if (!deriveCompositeKek(cb, oldPrepared->kek, oldComposite)) return kStatusError;
+            // macOS tries this without an old passcode when a user first logs in. That is no guess at the passcode.
+            if (!oldPrepared || !oldPrepared->valid || !slot_.find(kUidShared, false)) return kStatusWrongPasscode;
             uint8_t verifiedMaster[kKeyBytes];
-            const bool ok = aks_crypto::aes256KeyUnwrap(oldComposite, slot_.wrappedMaster,
-                                                        kWrappedKeyBytes, verifiedMaster);
-            aks_crypto::wipeMemory(oldComposite, sizeof oldComposite);
-            if (!ok) {
+            Match match;
+            const int32_t rc = openMasterLocked(kUidShared, *oldPrepared, nullptr, cb, verifiedMaster, match);
+            if (rc != kStatusSuccess) return rc;
+            if (keepsVersion1_) {
                 aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
-                recordFailureLocked(cb);
-                return blockedRemainingSec(cb) > 0u ? kStatusBlocked : kStatusWrongPasscode;
+                return kStatusNotReady;
             }
             memcpy(masterKey_, verifiedMaster, kKeyBytes);
             aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
@@ -731,38 +985,20 @@ public:
             if (initRc != kStatusSuccess) return initRc;
         }
 
-        uint8_t newComposite[kKeyBytes];
-        if (!deriveCompositeKek(cb, newPrepared.kek, newComposite)) return kStatusError;
         SlotImage next = slot_;
         next.flags |= kSlotFlagHasPasscode;
-        next.kdfId = newPrepared.kdfId;
-        next.kdfPasses = newPrepared.passes;
-        next.kdfMemKiB = newPrepared.memKiB;
-        next.pbkdf2Iters = newPrepared.pbkdf2Iters;
-        next.generation = generation_ + 1u;
-        next.failedAttempts = 0u;
-        memcpy(next.salt, newPrepared.salt, kSaltBytes);
-        const bool wrapOk = aks_crypto::aes256KeyWrap(newComposite, masterKey_, kKeyBytes, next.wrappedMaster);
-        aks_crypto::wipeMemory(newComposite, sizeof newComposite);
-        if (!wrapOk) {
+        aks_crypto::wipeMemory(next.wrappedMaster, sizeof next.wrappedMaster);
+        PasscodeEntry *device = next.find(kUidShared, false);
+        if (!device) device = next.add(kUidShared, false);
+        if (!device || !wrapMaster(cb, newPrepared, masterKey_, *device) || !storeLocked(cb, next)) {
             next.clear();
             return kStatusError;
         }
-        uint32_t target = 0;
-        if (!persistLocked(cb, next, target)) {
-            next.clear();
-            return kStatusError;
-        }
-        slot_ = next;
-        activeSlot_ = target;
-        generation_ = next.generation;
+        next.clear();
         hasPasscode_ = true;
-        failedAttempts_ = 0u;
-        blockedUntilSec_ = 0u;
         locked_ = false;
         unlockedSinceBoot_ = true;
         unwrapAllClassesLocked();
-        next.clear();
         return kStatusSuccess;
     }
 
@@ -770,54 +1006,29 @@ public:
     int32_t removePasscode(const PreparedKey &oldPrepared, const KeybagCallbacks &cb) {
         if (!initialized_ || corrupted_) return kStatusNotPermitted;
         if (!hasPasscode_) return kStatusSuccess;
-        if (blockedRemainingSec(cb) > 0u) return kStatusBlocked;
-        uint8_t oldComposite[kKeyBytes];
-        if (!deriveCompositeKek(cb, oldPrepared.kek, oldComposite)) return kStatusError;
+        if (slot_.perUser()) return kStatusUnsupported;
         uint8_t verifiedMaster[kKeyBytes];
-        const bool ok = aks_crypto::aes256KeyUnwrap(oldComposite, slot_.wrappedMaster,
-                                                    kWrappedKeyBytes, verifiedMaster);
-        aks_crypto::wipeMemory(oldComposite, sizeof oldComposite);
-        if (!ok) {
-            aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
-            recordFailureLocked(cb);
-            return blockedRemainingSec(cb) > 0u ? kStatusBlocked : kStatusWrongPasscode;
-        }
+        Match match;
+        const int32_t rc = openMasterLocked(kUidShared, oldPrepared, nullptr, cb, verifiedMaster, match);
+        if (rc != kStatusSuccess) return rc;
         uint8_t devKek[kKeyBytes];
         deriveKekFromDevice(cb, devKek);
         SlotImage next = slot_;
         next.flags &= ~kSlotFlagHasPasscode;
-        next.kdfId = kKdfNone;
-        next.kdfPasses = 0u;
-        next.kdfMemKiB = 0u;
-        next.pbkdf2Iters = 0u;
-        next.generation = generation_ + 1u;
-        next.failedAttempts = 0u;
-        memset(next.salt, 0, kSaltBytes);
-        const bool wrapOk = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next.wrappedMaster);
+        SlotImage::drop(next.find(kUidShared, false));
+        const bool ok = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next.wrappedMaster) && storeLocked(cb, next);
         aks_crypto::wipeMemory(devKek, sizeof devKek);
-        if (!wrapOk) {
+        next.clear();
+        if (!ok) {
             aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
-            next.clear();
             return kStatusError;
         }
-        uint32_t target = 0;
-        if (!persistLocked(cb, next, target)) {
-            aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
-            next.clear();
-            return kStatusError;
-        }
-        slot_ = next;
-        activeSlot_ = target;
-        generation_ = next.generation;
         memcpy(masterKey_, verifiedMaster, kKeyBytes);
         aks_crypto::wipeMemory(verifiedMaster, sizeof verifiedMaster);
         hasPasscode_ = false;
-        failedAttempts_ = 0u;
-        blockedUntilSec_ = 0u;
         locked_ = false;
         unlockedSinceBoot_ = true;
         unwrapAllClassesLocked();
-        next.clear();
         return kStatusSuccess;
     }
 
@@ -827,18 +1038,11 @@ public:
         if (!tag || !cb.writeSlot) return kStatusBadArgument;
         SlotImage next = slot_;
         next.flags |= kSlotFlagHasOwnership;
-        next.generation = generation_ + 1u;
         memcpy(next.ownershipTag, tag, kVerifierBytes);
-        uint32_t target = 0;
-        if (!persistLocked(cb, next, target)) {
-            next.clear();
-            return kStatusError;
-        }
-        slot_ = next;
-        activeSlot_ = target;
-        generation_ = next.generation;
-        hasOwnership_ = true;
+        const bool ok = storeLocked(cb, next);
         next.clear();
+        if (!ok) return kStatusError;
+        hasOwnership_ = true;
         return kStatusSuccess;
     }
 
@@ -942,23 +1146,30 @@ public:
     }
 
 private:
-    void startBackoffLocked(const KeybagCallbacks &cb) {
-        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
-        blockedUntilSec_ = (wait > 0u && cb.nowSeconds) ? cb.nowSeconds(cb.ctx) + wait : 0u;
+    static uint32_t remainingSec(const PasscodeEntry &e, const KeybagCallbacks &cb) {
+        if (!cb.nowSeconds || e.blockedUntilSec == 0u) return 0u;
+        const uint64_t now = cb.nowSeconds(cb.ctx);
+        if (now >= e.blockedUntilSec) return 0u;
+        const uint64_t diff = e.blockedUntilSec - now;
+        return diff > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(diff);
     }
 
-    void recordFailureLocked(const KeybagCallbacks &cb) {
-        ++failedAttempts_;
-        startBackoffLocked(cb);
+    const PasscodeEntry *passcodeEntry(uint32_t uid, bool pending) const {
+        const PasscodeEntry *e = answering(uid);
+        return e && pending ? slot_.find(e->uid, true) : e;
+    }
+
+    static void startBackoff(PasscodeEntry &e, const KeybagCallbacks &cb) {
+        const uint32_t wait = backoffSecondsForFailures(e.failedAttempts);
+        e.blockedUntilSec = (wait > 0u && cb.nowSeconds) ? cb.nowSeconds(cb.ctx) + wait : 0u;
+    }
+
+    void recordFailureLocked(uint32_t uid, const KeybagCallbacks &cb) {
+        PasscodeEntry *entry = slot_.find(uid, false);
+        ++entry->failedAttempts;
+        startBackoff(*entry, cb);
         SlotImage next = slot_;
-        next.generation = generation_ + 1u;
-        next.failedAttempts = failedAttempts_;
-        uint32_t target = 0;
-        if (persistLocked(cb, next, target)) {
-            slot_ = next;
-            activeSlot_ = target;
-            generation_ = next.generation;
-        }
+        (void)storeLocked(cb, next);
         next.clear();
     }
 };

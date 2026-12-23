@@ -139,6 +139,7 @@ extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
 extern "C" int native_aks_per_user_not_found(void) { return g_perUserNotFoundMode; }
 extern "C" int native_aks_soft_screen_lock(void) { return g_softScreenLockMode; }
 extern "C" int native_aks_ref_key_enabled(void) { return g_refKeyMode; }
+extern "C" uint32_t native_aks_caller_uid(void) { return 0; }
 extern "C" void native_aks_call_detail(uint32_t sel, uint32_t inCount, uint64_t in0, int32_t rc) {
     ++g_detailCalls;
     g_lastDetail = {sel, inCount, in0, rc};
@@ -867,7 +868,7 @@ int main() {
     subprocess.run([str(work / "test_full")], check=True)
 
     weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_soft_screen_lock",
-                  "-Wl,-U,_native_aks_call_detail"]
+                  "-Wl,-U,_native_aks_call_detail", "-Wl,-U,_native_aks_caller_uid"]
     for osx in (1, 0):
         out_bin = work / f"test_minimal_{osx}"
         subprocess.run([*common_flags, f"-DXNU_TARGET_OS_OSX={osx}", *weak_flags,

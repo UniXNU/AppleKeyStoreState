@@ -696,7 +696,28 @@ public:
                 KeybagSnapshot snap = snapshotKeybag();
                 if (snap.initialized && snap.hasPasscode) {
                     const uint8_t *pass = static_cast<const uint8_t *>(args->structureInput);
-                    const size_t passLen = args->structureInputSize;
+                    size_t passLen = args->structureInputSize;
+                    uint8_t passBuf[kMaxPasscodeBytes];
+                    const bool scalarPass = (!pass || passLen == 0u) && args->scalarInput &&
+                                            args->scalarInputCount >= 3 && args->scalarInput[2] != 0;
+                    if (scalarPass) {
+                        if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {
+                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.
+                            rc = kAksUnsupported;
+                            break;
+                        }
+                        if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {
+                            rc = kIOReturnBadArgument;
+                            break;
+                        }
+                        passLen = static_cast<size_t>(args->scalarInput[2]);
+                        if (native_aks_keybag_copyin(args->scalarInput[1], passBuf, passLen) != 0) {
+                            unixnu::aks_crypto::wipeMemory(passBuf, sizeof passBuf);
+                            rc = kIOReturnBadArgument;
+                            break;
+                        }
+                        pass = passBuf;
+                    }
                     if (!pass || passLen == 0u) {
                         KeybagLockGuard guard;
                         rc = gKeybag.isLocked() ? kAksNotPermitted : kIOReturnSuccess;
@@ -704,8 +725,10 @@ public:
                     }
                     auto cb = makeKeybagCallbacks();
                     unixnu::aks_keybag::PreparedKey prep;
-                    if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
-                            cb, pass, passLen, snap.salt, snap.kdf, prep)) {
+                    const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
+                        cb, pass, passLen, snap.salt, snap.kdf, prep);
+                    if (scalarPass) unixnu::aks_crypto::wipeMemory(passBuf, sizeof passBuf);
+                    if (!derived) {
                         rc = kIOReturnBadArgument;
                         break;
                     }
@@ -882,6 +905,11 @@ public:
             }
             if (!snap.hasPasscode) {
                 rc = kAksNotFound;
+                break;
+            }
+            if (args->scalarInput[4] != 0) {
+                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.
+                rc = kAksUnsupported;
                 break;
             }
             const uint64_t packedAddr = args->scalarInput[2];

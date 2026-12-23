@@ -44,20 +44,23 @@ constexpr uint32_t kLockUnlocked = 0u;
 constexpr uint32_t kLockLocked = 1u;
 constexpr uint32_t kLockDisabled = 3u;  // no passcode set
 
-// Protection classes (AppleKeyStore numeric class IDs 6..12 mapped onto 5 internal slots).
+// Protection classes (AppleKeyStore numeric class IDs mapped onto 5 internal slots).
 enum ClassIndex : uint32_t {
-    kIdxA = 0,  // Complete (6) - unavailable while locked
-    kIdxB = 1,  // CompleteUnlessOpen (7) - unwrap denied while locked
-    kIdxC = 2,  // AfterFirstUnlock (8) - unlocked after first unlock since boot
-    kIdxD = 3,  // Always (9) - always unlocked once loaded
+    kIdxA = 0,  // Complete / WhenUnlocked (1, 6, 9) - unavailable while locked
+    kIdxB = 1,  // CompleteUnlessOpen (2) - unwrap denied while locked
+    kIdxC = 2,  // AfterFirstUnlock (3, 7, 10) - unlocked after first unlock since boot
+    kIdxD = 3,  // Always (4, 5, 8, 11) - always unlocked once loaded
     kIdxP = 4,  // WhenPasscodeSetThisDeviceOnly (12) - requires passcode, locked when locked
     kNumClasses = 5,
 };
 
-constexpr uint32_t kKeyClassA = 6u;
-constexpr uint32_t kKeyClassB = 7u;
-constexpr uint32_t kKeyClassC = 8u;
-constexpr uint32_t kKeyClassD = 9u;
+// Keychain classes from keyclass_t; the "u" variants are ThisDeviceOnly.
+constexpr uint32_t kKeyClassAk = 6u;
+constexpr uint32_t kKeyClassCk = 7u;
+constexpr uint32_t kKeyClassDk = 8u;
+constexpr uint32_t kKeyClassAku = 9u;
+constexpr uint32_t kKeyClassCku = 10u;
+constexpr uint32_t kKeyClassDku = 11u;
 constexpr uint32_t kKeyClassAkpu = 12u;
 
 // Disk slot geometry (2 x 4 KiB = 8 KiB).
@@ -82,7 +85,8 @@ constexpr size_t kVerifierBytes = 32u;
 
 // Wrapped key envelope emitted by wrapKey() when keybag passcode mode is active.
 constexpr uint32_t kWrapMagic = 0x574b5855u;  // 'UXKW' LE
-constexpr uint8_t kWrapVersion = 1u;
+constexpr uint8_t kWrapVersion = 2u;
+constexpr uint8_t kWrapVersion1 = 1u;         // read only: wrapped with mapVersion1Class()
 constexpr size_t kWrapHeaderBytes = 8u;       // magic(4) + ver(1) + class(1) + reserved(2)
 constexpr size_t kWrapMaxPlainBytes = 256u;
 constexpr size_t kWrapMaxBlobBytes = kWrapHeaderBytes + 8u + 8u + kWrapMaxPlainBytes;  // hdr + KW_IV + len_block(8) + max
@@ -112,12 +116,23 @@ inline uint32_t backoffSecondsForFailures(uint32_t failures) {
 
 inline bool mapProtectionClass(uint32_t rawClass, ClassIndex &outIdx) {
     switch (rawClass) {
-    case 6u:  case 1u:  outIdx = kIdxA; return true;  // Complete (ak / aku)
-    case 7u:  case 2u:  outIdx = kIdxB; return true;  // CompleteUnlessOpen (ck / cku)
-    case 8u:  case 3u:  outIdx = kIdxC; return true;  // AfterFirstUnlock (dk / dku)
-    case 9u:  case 4u:  case 5u: outIdx = kIdxD; return true;  // Always
-    case 12u: outIdx = kIdxP; return true;            // WhenPasscodeSetThisDeviceOnly (akpu)
-    default:  return false;
+    case 1u: case kKeyClassAk: case kKeyClassAku: outIdx = kIdxA; return true;
+    case 2u: outIdx = kIdxB; return true;
+    case 3u: case kKeyClassCk: case kKeyClassCku: outIdx = kIdxC; return true;
+    case 4u: case 5u: case kKeyClassDk: case kKeyClassDku: outIdx = kIdxD; return true;
+    case kKeyClassAkpu: outIdx = kIdxP; return true;
+    default: return false;
+    }
+}
+
+// Not migrated to the current table: a version 1 blob is only readable with the class key that wrapped it.
+inline bool mapVersion1Class(uint32_t rawClass, ClassIndex &outIdx) {
+    switch (rawClass) {
+    case 7u: outIdx = kIdxB; return true;
+    case 8u: outIdx = kIdxC; return true;
+    case 9u: outIdx = kIdxD; return true;
+    case kKeyClassCku: case kKeyClassDku: return false;
+    default: return mapProtectionClass(rawClass, outIdx);
     }
 }
 
@@ -151,7 +166,7 @@ struct SlotOffsets {
     static constexpr size_t kKdfMemKiB = 28;
     static constexpr size_t kPbkdf2Iters = 32;
     static constexpr size_t kFailedAttempts = 36;
-    static constexpr size_t kBlockedUntilSec = 40;
+    // Bytes 40..47 are reserved (zero).
     static constexpr size_t kSalt = 48;            // 32 B
     static constexpr size_t kWrappedMaster = 80;   // 40 B
     static constexpr size_t kWrappedClass = 120;   // 5 * 40 = 200 B
@@ -167,7 +182,6 @@ struct SlotImage {
     uint32_t kdfMemKiB = 0;
     uint32_t pbkdf2Iters = 0;
     uint32_t failedAttempts = 0;
-    uint64_t blockedUntilSec = 0;
     uint8_t salt[kSaltBytes] = {};
     uint8_t wrappedMaster[kWrappedKeyBytes] = {};
     uint8_t wrappedClass[kNumClasses][kWrappedKeyBytes] = {};
@@ -188,7 +202,6 @@ struct SlotImage {
         aks_crypto::storeLe32(out + SlotOffsets::kKdfMemKiB, kdfMemKiB);
         aks_crypto::storeLe32(out + SlotOffsets::kPbkdf2Iters, pbkdf2Iters);
         aks_crypto::storeLe32(out + SlotOffsets::kFailedAttempts, failedAttempts);
-        aks_crypto::storeLe64(out + SlotOffsets::kBlockedUntilSec, blockedUntilSec);
         memcpy(out + SlotOffsets::kSalt, salt, kSaltBytes);
         memcpy(out + SlotOffsets::kWrappedMaster, wrappedMaster, kWrappedKeyBytes);
         memcpy(out + SlotOffsets::kWrappedClass, wrappedClass, sizeof wrappedClass);
@@ -216,7 +229,6 @@ struct SlotImage {
         kdfMemKiB = aks_crypto::loadLe32(in + SlotOffsets::kKdfMemKiB);
         pbkdf2Iters = aks_crypto::loadLe32(in + SlotOffsets::kPbkdf2Iters);
         failedAttempts = aks_crypto::loadLe32(in + SlotOffsets::kFailedAttempts);
-        blockedUntilSec = aks_crypto::loadLe64(in + SlotOffsets::kBlockedUntilSec);
         if (generation == 0u) return false;
         memcpy(salt, in + SlotOffsets::kSalt, kSaltBytes);
         memcpy(wrappedMaster, in + SlotOffsets::kWrappedMaster, kWrappedKeyBytes);
@@ -310,14 +322,17 @@ class KeybagEngine {
     }
 
     void lockVolatileClassesLocked() {
-        // Class A, B, and P keys are wiped from RAM while locked; C and D remain available after first unlock.
+        // Class A and P keys are wiped from RAM while locked; C and D remain available after first unlock. B is not wiped:
+        // version 1 wrapped AfterFirstUnlock items (ck) with it. classAvailable() closes class 2 instead.
         aks_crypto::wipeMemory(classKey_[kIdxA], kKeyBytes);
-        aks_crypto::wipeMemory(classKey_[kIdxB], kKeyBytes);
         aks_crypto::wipeMemory(classKey_[kIdxP], kKeyBytes);
         classLoaded_[kIdxA] = false;
-        classLoaded_[kIdxB] = false;
         classLoaded_[kIdxP] = false;
         aks_crypto::wipeMemory(masterKey_, sizeof masterKey_);
+    }
+
+    bool classAvailable(ClassIndex idx, uint32_t rawClass) const {
+        return classLoaded_[idx] && !(locked_ && rawClass == 2u);
     }
 
     bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
@@ -428,7 +443,8 @@ public:
         hasPasscode_ = (slot_.flags & kSlotFlagHasPasscode) != 0u;
         hasOwnership_ = (slot_.flags & kSlotFlagHasOwnership) != 0u;
         failedAttempts_ = slot_.failedAttempts;
-        blockedUntilSec_ = slot_.blockedUntilSec;
+        // Not a stored deadline: the clock is uptime, so one recorded before a restart could block for hours or not at all.
+        startBackoffLocked(cb);
         initialized_ = true;
 
         if (!hasPasscode_) {
@@ -631,7 +647,6 @@ public:
             SlotImage next = slot_;
             next.generation = generation_ + 1u;
             next.failedAttempts = 0u;
-            next.blockedUntilSec = 0u;
             uint32_t target = 0;
             if (persistLocked(cb, next, target)) {
                 slot_ = next;
@@ -669,7 +684,6 @@ public:
             SlotImage next = slot_;
             next.generation = generation_ + 1u;
             next.failedAttempts = 0u;
-            next.blockedUntilSec = 0u;
             uint32_t target = 0;
             if (persistLocked(cb, next, target)) {
                 slot_ = next;
@@ -727,7 +741,6 @@ public:
         next.pbkdf2Iters = newPrepared.pbkdf2Iters;
         next.generation = generation_ + 1u;
         next.failedAttempts = 0u;
-        next.blockedUntilSec = 0u;
         memcpy(next.salt, newPrepared.salt, kSaltBytes);
         const bool wrapOk = aks_crypto::aes256KeyWrap(newComposite, masterKey_, kKeyBytes, next.wrappedMaster);
         aks_crypto::wipeMemory(newComposite, sizeof newComposite);
@@ -779,7 +792,6 @@ public:
         next.pbkdf2Iters = 0u;
         next.generation = generation_ + 1u;
         next.failedAttempts = 0u;
-        next.blockedUntilSec = 0u;
         memset(next.salt, 0, kSaltBytes);
         const bool wrapOk = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next.wrappedMaster);
         aks_crypto::wipeMemory(devKek, sizeof devKek);
@@ -840,7 +852,7 @@ public:
         ClassIndex idx;
         if (!mapProtectionClass(rawClass, idx)) return kStatusNotFound;
         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
-        if (!classLoaded_[idx]) return kStatusNotPermitted;
+        if (!classAvailable(idx, rawClass)) return kStatusNotPermitted;
 
         // Plaintext payload: [len_le16, reserved(6)] + plain + zero pad to 8-byte boundary.
         uint8_t buf[8u + kWrapMaxPlainBytes];
@@ -874,12 +886,14 @@ public:
         outLen = 0;
         if (!initialized_ || corrupted_) return kStatusNotPermitted;
         if (!blob || blobLen < kWrapHeaderBytes + 24u || !out) return kStatusBadArgument;
-        if (aks_crypto::loadLe32(blob) != kWrapMagic || blob[4] != kWrapVersion) return kStatusError;
+        if (!isKeybagBlob(blob, blobLen)) return kStatusError;
         ClassIndex idx;
-        if (!mapProtectionClass(rawClass, idx)) return kStatusNotFound;
+        if (!(blob[4] == kWrapVersion1 ? mapVersion1Class(rawClass, idx) : mapProtectionClass(rawClass, idx))) {
+            return kStatusNotFound;
+        }
         if (blob[5] != static_cast<uint8_t>(rawClass & 0xffu)) return kStatusError;
         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
-        if (!classLoaded_[idx]) return kStatusNotPermitted;
+        if (!classAvailable(idx, rawClass)) return kStatusNotPermitted;
 
         const size_t wrappedLen = blobLen - kWrapHeaderBytes;
         if ((wrappedLen % 8u) != 0u || wrappedLen > 8u + 8u + kWrapMaxPlainBytes) return kStatusError;
@@ -907,7 +921,8 @@ public:
 
     static bool isKeybagBlob(const uint8_t *blob, size_t blobLen) {
         return blob && blobLen >= kWrapHeaderBytes &&
-               aks_crypto::loadLe32(blob) == kWrapMagic && blob[4] == kWrapVersion;
+               aks_crypto::loadLe32(blob) == kWrapMagic &&
+               (blob[4] == kWrapVersion || blob[4] == kWrapVersion1);
     }
 
     // Serializes the active 4 KiB slot image (no plaintext keys exposed) for aks_save_bag.
@@ -927,16 +942,17 @@ public:
     }
 
 private:
+    void startBackoffLocked(const KeybagCallbacks &cb) {
+        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
+        blockedUntilSec_ = (wait > 0u && cb.nowSeconds) ? cb.nowSeconds(cb.ctx) + wait : 0u;
+    }
+
     void recordFailureLocked(const KeybagCallbacks &cb) {
         ++failedAttempts_;
-        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
-        if (wait > 0u && cb.nowSeconds) {
-            blockedUntilSec_ = cb.nowSeconds(cb.ctx) + wait;
-        }
+        startBackoffLocked(cb);
         SlotImage next = slot_;
         next.generation = generation_ + 1u;
         next.failedAttempts = failedAttempts_;
-        next.blockedUntilSec = blockedUntilSec_;
         uint32_t target = 0;
         if (persistLocked(cb, next, target)) {
             slot_ = next;

@@ -31,6 +31,8 @@
 //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
 //   43       aks_ref_key_*                         gated by aks-refkey / native_aks_ref_key_enabled (default on iPadOS/iOS):
 //                                                  canonical DER/ACL engine with authenticated encrypted 'UXRK'/'UXRC' payloads
+//   57       aks_remote_peer_get_state             returns kIOReturnNotReady ("no remote peer", sharingd/AirDrop parity)
+//   88, 105  aks_change_secret_epilogue            two-phase passcode change epilogue (105/0x69 is the iOS 26/27 selector)
 //   160      aks_enable_cache_flow                 succeeds, no outputs
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -84,8 +86,8 @@ constexpr uint32_t kSelSaveBag = 3, kSelLoadBag = 6, kSelLockState = 7, kSelLock
 constexpr uint32_t kSelDeviceState = 17, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelStashCreate = 34, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelChangeSecret = 15, kSelBagUuid = 23, kSelGeneration = 40;
 constexpr uint32_t kSelRefKey = 43, kSelVerifyPassword = 42, kSelFvNewAccessToken = 74, kSelFvNewVerifier = 76;
-constexpr uint32_t kSelFvGetSize = 78, kSelFvOwnersExist = 84, kSelFvGetBlobState = 85;
-constexpr uint32_t kSelChangeSecretEpilogue = 88, kSelSeSupportInRm = 94, kSelSeSupportInRmIsSet = 107;
+constexpr uint32_t kSelRemotePeerGetState = 57, kSelFvGetSize = 78, kSelFvOwnersExist = 84, kSelFvGetBlobState = 85;
+constexpr uint32_t kSelChangeSecretEpilogue = 88, kSelSeSupportInRm = 94, kSelChangeSecretEpilogueIos = 105, kSelSeSupportInRmIsSet = 107;
 constexpr uint32_t kSelMementoGetState = 139, kSelGetInternalState = 142, kSelCacheFlow = 160;
 constexpr uint64_t kFvOpDeleteVerifier = 11, kFvOpGrantOwnership = 16, kFvOpOwnersExist = 17, kFvOpLockVolumeBag = 25, kFvOpSidpStatus = 26;
 constexpr uint32_t kVerifierMagic = 0x56465855u;     // 'UXFV' little-endian
@@ -1180,7 +1182,14 @@ public:
             rc = writeOutput(args, der, n);
             break;
         }
+        case kSelRemotePeerGetState:
+            // _aks_remote_peer_get_state (0x39, sharingd Apple Watch Auto Unlock / AirDrop):
+            // report no remote peer cleanly instead of unsupported/error spam.
+            args->scalarOutputCount = 0;
+            rc = kIOReturnNotReady;
+            break;
         case kSelChangeSecretEpilogue:
+        case kSelChangeSecretEpilogueIos:
             if (!keybagModeEnabled()) break;
             args->scalarOutputCount = 0;
             {

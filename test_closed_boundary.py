@@ -651,10 +651,15 @@ int main() {
         IOExternalMethodArguments pu{pwdUnlock, 4, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(9, &pu) == kIOReturnSuccess);
     }
-    // Everything else is unsupported (including 42 verify_session, 43 on macOS default, 87/93 persona, 105 volume bag); missing args is an error.
+    // Everything else is unsupported (including 42 verify_session, 43 on macOS default, 87/93 persona, 105 with keybag disabled); missing args is an error.
     for (uint32_t sel : {1u, 2u, 3u, 6u, 15u, 16u, 18u, 36u, 42u, 43u, 73u, 87u, 93u, 105u, 1000u}) {
         IOExternalMethodArguments x{in, 1, outScalar, 1, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &x) == (IOReturn)0xe00002c7);
+    }
+    // sel=57 (_aks_remote_peer_get_state) reports no remote peer cleanly (kIOReturnNotReady, 0 outputs).
+    {
+        IOExternalMethodArguments rp{in, 1, outScalar, 1, buffer, sizeof buffer};
+        assert(client->externalMethod(57, &rp) == kIOReturnNotReady && rp.scalarOutputCount == 0);
     }
     assert(client->externalMethod(7, nullptr) == (IOReturn)0xe00002bc);
     // Without an identity no key is derived, and wrapping reports the plain AKS error (must run before first key/uuid derivation).

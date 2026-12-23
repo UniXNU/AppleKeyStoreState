@@ -738,9 +738,13 @@ int main() {
     };
     assert(hasBsKey("kt") && hasBsKey("kid") && hasBsKey("id") && hasBsKey("sfa") && hasBsKey("sb") && hasBsKey("vgsg"));
 
-    // sel=88, 94, 107.
+    // sel=57 (remote peer get state), sel=88 & sel=105 (iOS 26/27 change-secret epilogue), 94, 107.
     IOExternalMethodArguments emptyArgs{nullptr, 0, nullptr, 0, nullptr, 0};
+    uint64_t rpOut[1] = {99};
+    IOExternalMethodArguments rpArgs{nullptr, 0, rpOut, 1, nullptr, 0};
+    assert(c->externalMethod(57, &rpArgs) == kIOReturnNotReady && rpArgs.scalarOutputCount == 0);
     assert(c->externalMethod(88, &emptyArgs) == kIOReturnSuccess);
+    assert(c->externalMethod(105, &emptyArgs) == kIOReturnSuccess);
     assert(c->externalMethod(94, &emptyArgs) == kIOReturnSuccess);
     uint64_t seOut[1] = {99};
     IOExternalMethodArguments seArgs{nullptr, 0, seOut, 1, nullptr, 0};

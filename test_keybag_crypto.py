@@ -216,6 +216,7 @@ struct MockEnv {
     uint64_t now = 1000;
     uint64_t rngCounter = 1;
     bool failWrites = false;
+    enum { kLands, kTears, kLandsUnreported } nextWrite = kLands;
     uint32_t writes = 0;
     uint8_t devId[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
 };
@@ -247,9 +248,16 @@ static void mockFree(void *, void *p, size_t n) {
 static bool mockWrite(void *ctx, uint32_t idx, const uint8_t data[kb::kSlotSize]) {
     auto *e = static_cast<MockEnv *>(ctx);
     if (e->failWrites || idx > 1) return false;
+    const auto fault = e->nextWrite;
+    e->nextWrite = MockEnv::kLands;
+    if (fault == MockEnv::kTears) {   // power lost, or an I/O error, in the middle of the write
+        memcpy(e->slots[idx], data, 100);
+        memset(e->slots[idx] + 100, 0xee, kb::kSlotSize - 100);
+        return false;
+    }
     memcpy(e->slots[idx], data, kb::kSlotSize);
     ++e->writes;
-    return true;
+    return fault != MockEnv::kLandsUnreported;
 }
 
 static kb::KeybagCallbacks makeCb(MockEnv &e) {
@@ -282,8 +290,8 @@ static void testKeybagLifecycle() {
     uint8_t plainOut[kb::kWrapMaxPlainBytes];
     size_t lenA = 0, lenC = 0, lenP = 0, pLen = 0;
 
-    assert(engine.wrapKey(kb::kKeyClassA, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
-    assert(engine.wrapKey(kb::kKeyClassC, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassAk, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
+    assert(engine.wrapKey(kb::kKeyClassCk, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
     assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof sampleKey, blobP, sizeof blobP, lenP) == kb::kStatusNotFound);
 
     // 3. Enable passcode with Argon2id (small 32 KiB x 2 passes for fast unit test)
@@ -300,9 +308,9 @@ static void testKeybagLifecycle() {
     // 4. Lock -> A, B, P blocked (0xe00002e2), C and D still readable
     assert(engine.lock() == kb::kStatusSuccess);
     assert(engine.isLocked() && engine.lockState() == kb::kLockLocked);
-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
-    assert(engine.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassCk, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(pLen == sizeof sampleKey && memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
 
     // 5. Wrong passcode escalation & backoff; bag wrap/unwrap NEVER returns 0xe007c008
@@ -317,7 +325,7 @@ static void testKeybagLifecycle() {
     assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
     assert(engine.blockedRemainingSec(cb) == 60);
     // While blocked, bag unwrap MUST return 0xe00002e2, NEVER 0xe007c008.
-    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen);
+    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen);
     assert(unwrapRc == kb::kStatusNotPermitted && unwrapRc != kb::kStatusBlocked);
     assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusBlocked);  // even right passcode blocked during backoff
 
@@ -333,7 +341,7 @@ static void testKeybagLifecycle() {
     env.now += 61;
     assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusSuccess);
     assert(!engine.isLocked() && engine.failedAttempts() == 0);
-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
@@ -353,7 +361,7 @@ static void testKeybagLifecycle() {
 
     // Now succeed change -> existing blobs remain decryptable!
     assert(engine.commitPasscodeChange(&prep1, prep2, cb) == kb::kStatusSuccess);
-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
@@ -378,7 +386,7 @@ static void testKeybagLifecycle() {
     kb::KeybagEngine corrupt;
     assert(corrupt.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusNotPermitted);
     assert(corrupt.isCorrupted() && corrupt.isLocked());
-    assert(corrupt.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+    assert(corrupt.unwrapKey(kb::kKeyClassCk, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
 
     // Restore intact slots and test passcode_reset=1 wipe
     memcpy(env.slots[0], savedSlot0, kb::kSlotSize);
@@ -451,9 +459,446 @@ static void testKeybagLifecycle() {
     assert(st.policiesPassed == 1 && st.policiesFailed == 2 && st.biometryRejected == 2 && st.sepRejected == 3);
 }
 
+// Class IDs follow keyclass_t: ak=6 ck=7 dk=8, this-device-only aku=9 cku=10 dku=11, akpu=12.
+static void testKeyClassMapping() {
+    MockEnv env;
+    auto cb = makeCb(env);
+    kb::KeybagEngine engine;
+    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    const uint8_t pw[] = "class-map-pass";
+    uint8_t salt[kb::kSaltBytes];
+    mockRng(&env, salt, sizeof salt);
+    kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+    kb::PreparedKey prep;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw, sizeof pw - 1, salt, params, prep));
+    assert(engine.commitPasscodeChange(nullptr, prep, cb) == kb::kStatusSuccess);
+
+    uint8_t key[16], out[kb::kWrapMaxPlainBytes];
+    for (unsigned i = 0; i < sizeof key; ++i) key[i] = static_cast<uint8_t>(0xa0 + i);
+    size_t outLen = 0;
+
+    // Version 1 envelopes for the same bag, recorded before the class table changed.
+    struct V1Blob { uint32_t cls; const char *hex; };
+    const V1Blob v1[] = {
+        {6, "55584b570106000051d3a0245cb3041f2f70230d5bb9b71f267b2a30012ec84db212e48f9a7b263c"},
+        {7, "55584b5701070000c41fd56b49b9104ca19725c05447269ef8700e62a9c6d52fc107ee0244659cd1"},
+        {8, "55584b5701080000e78e59673126350015f442e5e751f322ea1ad8925c8d8e725e788f4823c478b0"},
+        {9, "55584b57010900006043daf5a06fbf9a16182c0f3446830de55693fc1954b1eb872714335fc185bf"},
+        {12, "55584b57010c0000e347ec1ba80a51a47c1f88a413a066b6725c7afee436b4ca612a15e91a337333"},
+    };
+    auto openV1 = [&](kb::KeybagEngine &e, bool locked = false) {
+        for (const V1Blob &b : v1) {
+            uint8_t raw[40];
+            for (size_t i = 0; i < sizeof raw; ++i) {
+                const char byteHex[3] = {b.hex[2 * i], b.hex[2 * i + 1], 0};
+                raw[i] = static_cast<uint8_t>(strtoul(byteHex, nullptr, 16));
+            }
+            assert(kb::KeybagEngine::isKeybagBlob(raw, sizeof raw));
+            const bool closed = locked && (b.cls == 6 || b.cls == 12);
+            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) ==
+                   (closed ? kb::kStatusNotPermitted : kb::kStatusSuccess));
+            if (closed) continue;
+            assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
+        }
+    };
+    openV1(engine);
+
+    uint8_t blobs[13][kb::kWrapMaxBlobBytes];
+    size_t lens[13] = {};
+    for (uint32_t c = 6; c <= 12; ++c) {
+        assert(engine.wrapKey(c, key, sizeof key, blobs[c], sizeof blobs[c], lens[c]) == kb::kStatusSuccess);
+        assert(kb::KeybagEngine::isKeybagBlob(blobs[c], lens[c]));
+    }
+    assert(engine.wrapKey(13, key, sizeof key, out, sizeof out, outLen) == kb::kStatusNotFound);
+    auto expectOpen = [&](kb::KeybagEngine &e, uint32_t c, bool readable) {
+        const int32_t rc = e.unwrapKey(c, blobs[c], lens[c], out, sizeof out, outLen);
+        assert(rc == (readable ? kb::kStatusSuccess : kb::kStatusNotPermitted));
+        if (readable) assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
+        uint8_t tmp[kb::kWrapMaxBlobBytes];
+        size_t tmpLen = 0;
+        assert(e.wrapKey(c, key, sizeof key, tmp, sizeof tmp, tmpLen) == rc);
+    };
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, true);
+
+    // Screen lock: only the WhenUnlocked classes (ak, aku, akpu) close.
+    assert(engine.lock() == kb::kStatusSuccess);
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, c != 6 && c != 9 && c != 12);
+    // Version 1 wrapped ck (7) with the class B key, which file class 2 loses at screen lock.
+    openV1(engine, true);
+    assert(engine.wrapKey(2, key, sizeof key, out, sizeof out, outLen) == kb::kStatusNotPermitted);
+
+    // Restart: everything is closed until the first unlock, then both envelope versions open.
+    kb::KeybagEngine rebooted;
+    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(rebooted, c, false);
+    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusSuccess);
+    for (uint32_t c = 6; c <= 12; ++c) expectOpen(rebooted, c, true);
+    openV1(rebooted);
+}
+
+static uint32_t slotVersion(const uint8_t *slot) { return crypto::loadLe32(slot + 4); }
+
+// Whether `slot` alone, with the other one lost, opens for `uid` with `pass`.
+static bool slotOpens(const uint8_t *slot, const char *pass, uint32_t uid);
+
+struct UserBag {
+    MockEnv env;
+    kb::KeybagCallbacks cb = makeCb(env);
+    kb::KeybagEngine engine;
+
+    kb::PreparedKey derive(const char *pass, uint32_t uid, bool pending = false) {
+        kb::PreparedKey k;
+        const size_t n = strlen(pass);
+        if (engine.hasPasscodeEntry(uid, pending)) {
+            assert(kb::KeybagEngine::derivePasscodeKey(cb, reinterpret_cast<const uint8_t *>(pass), n,
+                                                       engine.activeSalt(uid, pending), engine.activeKdfParams(uid, pending), k));
+        }
+        return k;
+    }
+    kb::PreparedKey fresh(const char *pass) {
+        kb::PreparedKey k;
+        uint8_t salt[kb::kSaltBytes];
+        mockRng(&env, salt, sizeof salt);
+        kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+        assert(kb::KeybagEngine::derivePasscodeKey(cb, reinterpret_cast<const uint8_t *>(pass), strlen(pass), salt, params, k));
+        return k;
+    }
+    int32_t unlock(const char *pass, uint32_t uid) {
+        const kb::PreparedKey pending = derive(pass, uid, true);
+        return engine.unlockWithPrepared(derive(pass, uid), cb, uid, &pending);
+    }
+    int32_t verify(const char *pass, uint32_t uid) {
+        const kb::PreparedKey pending = derive(pass, uid, true);
+        return engine.verifyWithPrepared(derive(pass, uid), cb, uid, &pending);
+    }
+    int32_t set(uint32_t authUid, const char *auth, uint32_t uid, const char *pass) {
+        const kb::PreparedKey pending = derive(auth, authUid, true);
+        return engine.setUserPasscode(authUid, derive(auth, authUid), &pending, uid, fresh(pass), cb);
+    }
+    int32_t remove(uint32_t authUid, const char *auth, uint32_t uid) {
+        const kb::PreparedKey pending = derive(auth, authUid, true);
+        return engine.removeUserPasscode(authUid, derive(auth, authUid), &pending, uid, cb);
+    }
+    int32_t restart() { return engine.loadFromSlots(env.slots[0], env.slots[1], cb); }
+    // A version 1 bag whose passcode every user shares.
+    void startShared(const char *pass) {
+        assert(restart() == kb::kStatusSuccess);
+        assert(engine.commitPasscodeChange(nullptr, fresh(pass), cb) == kb::kStatusSuccess);
+    }
+    // The state after the first restart in the new format, with both users in it.
+    void startUsers(const char *pass) {
+        startShared(pass);
+        assert(unlock(pass, 501) == kb::kStatusSuccess && unlock(pass, 502) == kb::kStatusSuccess);
+        assert(restart() == kb::kStatusSuccess && unlock(pass, 501) == kb::kStatusSuccess);
+    }
+};
+
+static bool slotOpens(const uint8_t *slot, const char *pass, uint32_t uid) {
+    UserBag b;
+    memcpy(b.env.slots[0], slot, kb::kSlotSize);
+    assert(b.restart() == kb::kStatusSuccess);
+    return b.unlock(pass, uid) == kb::kStatusSuccess;
+}
+
+// What the class keys protected before must stay readable through every change of passcode.
+struct SavedItem {
+    uint8_t key[16], blob[kb::kWrapMaxBlobBytes];
+    size_t len = 0;
+    explicit SavedItem(kb::KeybagEngine &e) {
+        memset(key, 0x5c, sizeof key);
+        assert(e.wrapKey(6, key, sizeof key, blob, sizeof blob, len) == kb::kStatusSuccess);
+    }
+    bool opens(kb::KeybagEngine &e) const {
+        uint8_t out[kb::kWrapMaxPlainBytes];
+        size_t n = 0;
+        return e.unwrapKey(6, blob, len, out, sizeof out, n) == kb::kStatusSuccess && n == sizeof key && !memcmp(out, key, n);
+    }
+};
+
+static void testUserPasscodes() {
+    constexpr uint32_t shared = kb::kUidShared;
+    {   // One passcode for the device keeps writing version 1, which older drivers read.
+        UserBag b;
+        b.startShared("first");
+        assert(b.engine.lock() == kb::kStatusSuccess && b.unlock("first", shared) == kb::kStatusSuccess);
+        assert(b.unlock("wrong", shared) == kb::kStatusWrongPasscode && b.unlock("first", shared) == kb::kStatusSuccess);
+        assert(slotVersion(b.env.slots[0]) == 1 && slotVersion(b.env.slots[1]) == 1);
+    }
+    {   // Conversion: the first unlock by a known user copies the passcode to that user and leaves the version 1 slot alone.
+        UserBag b;
+        b.startShared("first");
+        const SavedItem item(b.engine);
+        assert(b.restart() == kb::kStatusSuccess);
+        const uint32_t old = crypto::loadLe64(b.env.slots[0] + 16) > crypto::loadLe64(b.env.slots[1] + 16) ? 0 : 1;
+        uint8_t before[kb::kSlotSize];
+        memcpy(before, b.env.slots[old], sizeof before);
+        assert(b.unlock("wrong", 501) == kb::kStatusWrongPasscode && b.unlock("first", 501) == kb::kStatusSuccess);
+        const uint32_t kept = slotVersion(b.env.slots[0]) == 1 ? 0 : 1;
+        assert(slotVersion(b.env.slots[kept]) == 1 && slotVersion(b.env.slots[1 - kept]) == 2);
+        memcpy(before, b.env.slots[kept], sizeof before);
+        assert(b.engine.keepsVersion1() && b.engine.hasOwnPasscode(501) && !b.engine.hasOwnPasscode(502));
+        // Later writes in this boot go over the new slot, the old one stays byte for byte.
+        assert(b.unlock("first", 502) == kb::kStatusSuccess && b.unlock("wrong", 501) == kb::kStatusWrongPasscode);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && item.opens(b.engine));
+        assert(!memcmp(before, b.env.slots[kept], sizeof before));
+        // A change now would leave the old passcode in that slot, so it waits.
+        assert(b.set(501, "first", 501, "second") == kb::kStatusNotReady && b.remove(501, "first", shared) == kb::kStatusNotReady);
+        assert(b.engine.failedAttempts() == 0);
+        // The slot is released by the first unlock of a bag that was read from the disk in the new format, not by reading it.
+        assert(b.restart() == kb::kStatusSuccess && b.engine.keepsVersion1() && b.engine.isLocked());
+        assert(b.unlock("wrong", 501) == kb::kStatusWrongPasscode && !memcmp(before, b.env.slots[kept], sizeof before));
+        b.env.failWrites = true;
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && !b.engine.isLocked());
+        b.env.failWrites = false;
+        // Released, though not overwritten yet; the next restart or write does that.
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && !b.engine.keepsVersion1());
+        assert(b.restart() == kb::kStatusSuccess && b.engine.keepsVersion1());
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && !b.engine.keepsVersion1());
+        assert(slotVersion(b.env.slots[0]) == 2 && slotVersion(b.env.slots[1]) == 2 && item.opens(b.engine));
+    }
+    {   // Going back: with the new slot unreadable, as it is to an older driver, the version 1 slot still opens the items.
+        UserBag b;
+        b.startShared("first");
+        const SavedItem item(b.engine);
+        assert(b.restart() == kb::kStatusSuccess && b.unlock("first", 501) == kb::kStatusSuccess);
+        b.env.slots[slotVersion(b.env.slots[0]) == 2 ? 0 : 1][600] ^= 1;
+        assert(b.restart() == kb::kStatusSuccess && !b.engine.hasOwnPasscode(501));
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && item.opens(b.engine));
+    }
+    {   // A conversion that cannot be written still unlocks, and is tried again.
+        UserBag b;
+        b.startShared("first");
+        assert(b.restart() == kb::kStatusSuccess);
+        b.env.failWrites = true;
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && !b.engine.hasOwnPasscode(501) && !b.engine.isLocked());
+        b.env.failWrites = false;
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.engine.hasOwnPasscode(501));
+    }
+    {   // Changing one user's passcode: both work until the new one is used, then only the new one; the other user is untouched.
+        UserBag b;
+        b.startUsers("first");
+        const SavedItem item(b.engine);
+        assert(b.set(501, "wrong", 501, "second") == kb::kStatusWrongPasscode && !b.engine.hasPasscodeEntry(501, true));
+        assert(b.set(501, "first", 501, "second") == kb::kStatusSuccess && b.engine.hasPasscodeEntry(501, true));
+        for (const char *pass : {"first", "second"}) {   // power lost before or after the account changed
+            UserBag cut;
+            memcpy(cut.env.slots, b.env.slots, sizeof cut.env.slots);
+            assert(cut.restart() == kb::kStatusSuccess && cut.unlock(pass, 501) == kb::kStatusSuccess && item.opens(cut.engine));
+        }
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.engine.hasPasscodeEntry(501, true));
+        assert(b.engine.lock() == kb::kStatusSuccess && b.verify("second", 501) == kb::kStatusSuccess && b.engine.isLocked());
+        // Neither slot holds the old passcode's wrapping any more.
+        for (const uint8_t *slot : b.env.slots) assert(!slotOpens(slot, "first", 501) && slotOpens(slot, "second", 501));
+        assert(!b.engine.hasPasscodeEntry(501, true) && b.unlock("first", 501) == kb::kStatusWrongPasscode);
+        assert(b.unlock("second", 502) == kb::kStatusWrongPasscode && b.unlock("first", 502) == kb::kStatusSuccess);
+        assert(b.restart() == kb::kStatusSuccess && b.unlock("second", 501) == kb::kStatusSuccess && item.opens(b.engine));
+    }
+    {   // A change that was given up is replaced by the next one.
+        UserBag b;
+        b.startUsers("first");
+        assert(b.set(501, "first", 501, "typo") == kb::kStatusSuccess && b.set(501, "first", 501, "second") == kb::kStatusSuccess);
+        assert(b.unlock("typo", 501) == kb::kStatusWrongPasscode && b.unlock("second", 501) == kb::kStatusSuccess);
+        // The passcode that is still pending is accepted as the current one.
+        assert(b.set(501, "second", 501, "third") == kb::kStatusSuccess && b.set(501, "third", 501, "fourth") == kb::kStatusSuccess);
+        assert(b.unlock("second", 501) == kb::kStatusWrongPasscode && b.unlock("fourth", 501) == kb::kStatusSuccess);
+        assert(b.unlock("third", 501) == kb::kStatusWrongPasscode);
+    }
+    {   // A write that fails changes nothing.
+        UserBag b;
+        b.startUsers("first");
+        b.env.failWrites = true;
+        assert(b.set(501, "first", 501, "second") == kb::kStatusError && !b.engine.hasPasscodeEntry(501, true));
+        b.env.failWrites = false;
+        assert(b.unlock("second", 501) == kb::kStatusWrongPasscode && b.unlock("first", 501) == kb::kStatusSuccess);
+    }
+    {   // Failures and their waiting time belong to one user, also across a restart.
+        UserBag b;
+        b.startUsers("first");
+        for (int i = 0; i < 4; ++i) assert(b.unlock("wrong", 502) == kb::kStatusWrongPasscode);
+        assert(b.unlock("wrong", 502) == kb::kStatusBlocked && b.unlock("first", 502) == kb::kStatusBlocked);
+        assert(b.engine.failedAttempts(502) == 5 && b.engine.failedAttempts(501) == 0 && b.engine.failedAttempts() == 5);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.unlock("first", 502) == kb::kStatusBlocked);
+        assert(b.restart() == kb::kStatusSuccess && b.unlock("first", 502) == kb::kStatusBlocked);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.set(502, "first", 502, "second") == kb::kStatusBlocked);
+        b.env.now += 61;
+        assert(b.unlock("first", 502) == kb::kStatusSuccess && b.engine.failedAttempts() == 0);
+    }
+    {   // Another user's passcode adds a user, but never replaces one.
+        UserBag b;
+        b.startUsers("first");
+        const SavedItem item(b.engine);
+        assert(b.set(501, "wrong", 503, "third") == kb::kStatusWrongPasscode && b.set(501, "first", 503, "third") == kb::kStatusSuccess);
+        assert(b.set(501, "first", 502, "stolen") == kb::kStatusNotPermitted && b.unlock("first", 502) == kb::kStatusSuccess);
+        assert(b.restart() == kb::kStatusSuccess && b.unlock("third", 503) == kb::kStatusSuccess && item.opens(b.engine));
+        // Without the shared passcode a user who has none is refused and nobody is charged for it.
+        assert(b.remove(501, "first", shared) == kb::kStatusSuccess && b.unlock("first", 504) == kb::kStatusNotFound);
+        assert(b.unlock("first", shared) == kb::kStatusNotFound && b.engine.failedAttempts() == 0);
+        for (const uint8_t *slot : b.env.slots) assert(!slotOpens(slot, "first", shared) && slotOpens(slot, "first", 501));
+        assert(b.remove(501, "first", 503) == kb::kStatusSuccess && b.unlock("third", 503) == kb::kStatusNotFound);
+        assert(b.remove(501, "first", 503) == kb::kStatusNotFound && b.remove(501, "first", 501) == kb::kStatusBadArgument);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.unlock("first", 502) == kb::kStatusSuccess);
+    }
+    {   // The shared passcode stays with whoever uses it: changing it does not move the users who have their own.
+        UserBag b;
+        b.startUsers("first");
+        const kb::PreparedKey old = b.derive("first", shared);
+        assert(b.engine.commitPasscodeChange(nullptr, b.fresh("second"), b.cb) == kb::kStatusWrongPasscode);
+        assert(b.engine.failedAttempts() == 0);
+        assert(b.engine.commitPasscodeChange(&old, b.fresh("second"), b.cb) == kb::kStatusSuccess);
+        assert(b.unlock("second", shared) == kb::kStatusSuccess && b.unlock("first", 501) == kb::kStatusSuccess);
+        assert(b.engine.removePasscode(b.derive("second", shared), b.cb) == kb::kStatusUnsupported);
+    }
+    {   // A full table refuses another user and keeps the rest. The last entry is for changes of passcode.
+        UserBag b;
+        b.startUsers("first");
+        uint32_t uid = 503;
+        while (b.set(501, "first", uid, "x") == kb::kStatusSuccess) ++uid;
+        assert(uid == 501 + kb::kMaxEntries - 2 && b.set(501, "first", uid, "x") == kb::kStatusNoSpace);
+        assert(b.unlock("first", 900) == kb::kStatusSuccess && !b.engine.hasOwnPasscode(900));
+        assert(b.set(501, "first", 501, "second") == kb::kStatusSuccess && b.unlock("second", 501) == kb::kStatusSuccess);
+        assert(b.unlock("x", uid - 1) == kb::kStatusSuccess);
+    }
+    {   // No change before the conversion either: the version 1 slot would go on accepting the old passcode.
+        UserBag b;
+        b.startShared("first");
+        assert(b.restart() == kb::kStatusSuccess && b.set(501, "first", 501, "second") == kb::kStatusNotReady);
+        assert(slotVersion(b.env.slots[0]) == 1 && slotVersion(b.env.slots[1]) == 1);
+        // Nor does the device passcode change while that slot is kept.
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.engine.keepsVersion1());
+        const kb::PreparedKey old = b.derive("first", shared);
+        assert(b.engine.commitPasscodeChange(nullptr, b.fresh("second"), b.cb) == kb::kStatusWrongPasscode);
+        assert(b.engine.commitPasscodeChange(&old, b.fresh("second"), b.cb) == kb::kStatusNotReady && b.engine.failedAttempts() == 0);
+    }
+    {   // The list of users and the kept slot tell the three states apart; keepsVersion1() alone does not.
+        const auto state = [](const UserBag &b) {
+            uint32_t uids[kb::kMaxEntries], pending;
+            const size_t n = b.engine.listUsers(uids, kb::kMaxEntries, pending);
+            const bool onlyShared = n == 1 && uids[0] == shared;
+            assert(onlyShared == !b.engine.hasUsers());
+            return b.engine.keepsVersion1() ? 1 : onlyShared ? 0 : 2;   // waiting for confirmation, not started, complete
+        };
+        // The account's password became "second" while the bag still had "first" and no user had unlocked it in the new format.
+        UserBag b;
+        b.startShared("first");
+        const SavedItem item(b.engine);
+        assert(b.restart() == kb::kStatusSuccess && state(b) == 0);
+        assert(b.unlock("second", 501) == kb::kStatusWrongPasscode && state(b) == 0 && b.engine.isLocked());
+        // The state is refused before the passcode is looked at, so this does not tell whether "second" is the right one.
+        assert(b.set(501, "first", 501, "second") == kb::kStatusNotReady && b.set(501, "second", 501, "third") == kb::kStatusNotReady);
+        assert(b.engine.failedAttempts() == 1);
+        UserBag other;
+        memcpy(other.env.slots, b.env.slots, sizeof other.env.slots);
+        // Way 1: the former password once more, a restart in between, then the change.
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && state(b) == 1 && item.opens(b.engine));
+        assert(b.set(501, "first", 501, "second") == kb::kStatusNotReady);
+        assert(b.restart() == kb::kStatusSuccess && state(b) == 1);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && state(b) == 2);
+        assert(b.set(501, "first", 501, "second") == kb::kStatusSuccess && b.unlock("second", 501) == kb::kStatusSuccess);
+        assert(b.restart() == kb::kStatusSuccess && state(b) == 2 && b.unlock("second", 501) == kb::kStatusSuccess && item.opens(b.engine));
+        // Way 2: a second user gives the former passcode, which lets the first one in with the password of the account.
+        assert(other.restart() == kb::kStatusSuccess && state(other) == 0);
+        assert(other.verify("first", 502) == kb::kStatusSuccess && state(other) == 1);
+        assert(other.set(502, "first", 501, "second") == kb::kStatusSuccess && other.unlock("second", 501) == kb::kStatusSuccess);
+        assert(other.restart() == kb::kStatusSuccess && state(other) == 1);
+        assert(other.unlock("second", 501) == kb::kStatusSuccess && state(other) == 2 && item.opens(other.engine));
+    }
+    for (const auto fault : {MockEnv::kTears, MockEnv::kLandsUnreported}) {
+        for (const bool shifted : {false, true}) {   // the version 1 slot is either of the two
+            UserBag b;
+            b.startShared("first");
+            const SavedItem item(b.engine);
+            if (shifted) assert(b.unlock("wrong", shared) == kb::kStatusWrongPasscode);
+            assert(b.restart() == kb::kStatusSuccess && b.unlock("first", 501) == kb::kStatusSuccess);
+            assert(b.restart() == kb::kStatusSuccess && b.engine.keepsVersion1());
+            // The write that releases the version 1 slot fails, and so does the one after it: a good slot is left all the time.
+            b.env.nextWrite = fault;
+            assert(b.unlock("first", 501) == kb::kStatusSuccess && item.opens(b.engine));
+            b.env.nextWrite = fault;
+            assert(b.unlock("wrong", 501) == kb::kStatusWrongPasscode);
+            {
+                UserBag cut;
+                memcpy(cut.env.slots, b.env.slots, sizeof cut.env.slots);
+                assert(cut.restart() == kb::kStatusSuccess && cut.unlock("first", 501) == kb::kStatusSuccess && item.opens(cut.engine));
+            }
+            // A later change is the newest slot after a restart.
+            assert(b.unlock("first", 501) == kb::kStatusSuccess && b.set(501, "first", 501, "second") == kb::kStatusSuccess);
+            assert(b.unlock("second", 501) == kb::kStatusSuccess && b.restart() == kb::kStatusSuccess);
+            assert(b.unlock("first", 501) == kb::kStatusWrongPasscode && b.unlock("second", 501) == kb::kStatusSuccess);
+            assert(item.opens(b.engine));
+        }
+    }
+    {   // A second conversion in one boot keeps its version 1 slot until a restart as well.
+        UserBag b;
+        b.startUsers("first");
+        assert(b.remove(shared, "first", 501) == kb::kStatusSuccess && b.remove(shared, "first", 502) == kb::kStatusSuccess);
+        assert(slotVersion(b.env.slots[0]) == 1 && slotVersion(b.env.slots[1]) == 1);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && b.unlock("first", 501) == kb::kStatusSuccess);
+        assert(b.engine.keepsVersion1() && slotVersion(b.env.slots[0]) != slotVersion(b.env.slots[1]));
+    }
+    {   // Two callers use the new passcode for the first time at once: the first one retires the old passcode, the second still opens.
+        UserBag b;
+        b.startUsers("first");
+        assert(b.set(501, "first", 501, "second") == kb::kStatusSuccess && b.engine.lock() == kb::kStatusSuccess);
+        const kb::PreparedKey current = b.derive("second", 501), pending = b.derive("second", 501, true);
+        assert(b.engine.verifyWithPrepared(current, b.cb, 501, &pending) == kb::kStatusSuccess);
+        assert(b.engine.unlockWithPrepared(current, b.cb, 501, &pending) == kb::kStatusSuccess && !b.engine.isLocked());
+    }
+    {   // A pending passcode that allows adding a user is thereby used, and the old one leaves both slots.
+        UserBag b;
+        b.startUsers("first");
+        assert(b.set(501, "first", 501, "second") == kb::kStatusSuccess && b.set(501, "second", 503, "third") == kb::kStatusSuccess);
+        for (const uint8_t *slot : b.env.slots) assert(!slotOpens(slot, "first", 501) && slotOpens(slot, "second", 501));
+    }
+}
+
+// The clock is uptime, so a deadline recorded in one boot means nothing in the next.
+static void testBackoffAcrossRestart() {
+    MockEnv env;
+    env.now = 3000;
+    auto cb = makeCb(env);
+    kb::KeybagEngine engine;
+    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    const uint8_t pw[] = "restart-pass", bad[] = "restart-typo";
+    uint8_t salt[kb::kSaltBytes];
+    mockRng(&env, salt, sizeof salt);
+    kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
+    kb::PreparedKey prep, badPrep;
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw, sizeof pw - 1, salt, params, prep));
+    assert(kb::KeybagEngine::derivePasscodeKey(cb, bad, sizeof bad - 1, salt, params, badPrep));
+    assert(engine.commitPasscodeChange(nullptr, prep, cb) == kb::kStatusSuccess);
+
+    auto restartAt = [&](uint64_t uptime, uint32_t wantFailures, uint32_t wantWait) {
+        env.now = uptime;
+        kb::KeybagEngine e;
+        assert(e.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+        assert(e.isLocked() && e.failedAttempts() == wantFailures);
+        assert(e.blockedRemainingSec(cb) == wantWait);
+    };
+    for (int i = 0; i < 4; ++i) assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusWrongPasscode);
+    restartAt(30, 4, 0);
+    env.now = 3000;
+    assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
+    assert(engine.blockedRemainingSec(cb) == 60);
+
+    // An early restart waits the full step once, not until the previous boot's uptime; a late one cannot skip it.
+    restartAt(30, 5, 60);
+    restartAt(90000, 5, 60);
+
+    env.now = 30;
+    kb::KeybagEngine rebooted;
+    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
+    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusBlocked && rebooted.failedAttempts() == 5);
+    env.now = 90;
+    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusSuccess);
+    restartAt(30, 0, 0);
+}
+
 int main() {
     testCryptoVectors();
     testKeybagLifecycle();
+    testBackoffAcrossRestart();
+    testKeyClassMapping();
+    testUserPasscodes();
     puts("PASS: crypto vectors (SHA-256, HMAC, PBKDF2, AES-256 FIPS197, RFC3394, BLAKE2b, Argon2id p=1), dual-slot keybag, and passcode policy");
     return 0;
 }
@@ -476,7 +921,12 @@ static uint64_t gClock = 2000;
 static std::mutex gKbMutex;
 static const uint8_t gId[8] = {10, 20, 30, 40, 50, 60, 70, 80};
 
+int g_perUserMode = -1;
+extern "C" int native_aks_per_user_not_found(void) { return g_perUserMode; }
 extern "C" {
+static uint32_t gCallerUid = 0;
+void test_set_caller_uid(uint32_t uid) { gCallerUid = uid; }
+uint32_t native_aks_caller_uid(void) { return gCallerUid; }
 const uint8_t *test_get_slot(uint32_t idx) { return gDisk[idx]; }
 void native_aks_keybag_lock(void) { gKbMutex.lock(); }
 void native_aks_keybag_unlock(void) { gKbMutex.unlock(); }
@@ -513,6 +963,8 @@ size_t native_aks_device_id(uint8_t *out, size_t cap) {
 }
 ''')
         (work / "test_integration.cpp").write_text(r'''
+#include <string>
+#include <initializer_list>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -521,8 +973,10 @@ size_t native_aks_device_id(uint8_t *out, size_t cap) {
 #include "IOKit/IOUserClient.h"
 #include "NativeKeyStoreEvents.cpp"
 
+extern int g_perUserMode;
 extern "C" const uint8_t *test_get_slot(uint32_t idx);
 extern "C" void test_set_fail_copyin(bool fail);
+extern "C" void test_set_caller_uid(uint32_t uid);
 
 static size_t packVerifyItem(uint8_t *out, const void *item0, uint32_t len0,
                              const void *item1 = nullptr, uint32_t len1 = 0) {
@@ -588,6 +1042,16 @@ int main() {
     assert(c->externalMethod(10, &wKb) == kIOReturnSuccess);
     assert(unixnu::aks_keybag::KeybagEngine::isKeybagBlob(kbBlob, wKb.structureOutputSize));
 
+    // secd's ThisDeviceOnly classes (cku=10, dku=11) wrap through sel=10 as well.
+    for (uint64_t cls = 10; cls <= 11; ++cls) {
+        uint64_t wInU[2] = {0, cls};
+        uint8_t blobU[512];
+        IOExternalMethodArguments wU{wInU, 2, wOut, 1, blobU, sizeof blobU, nullptr, 0, key, sizeof key};
+        assert(c->externalMethod(10, &wU) == kIOReturnSuccess && wOut[0] == cls);
+        IOExternalMethodArguments uU{wInU, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, blobU, wU.structureOutputSize};
+        assert(c->externalMethod(11, &uU) == kIOReturnSuccess && memcmp(plain, key, 32) == 0);
+    }
+
     // Lock via sel=8 -> unwrap Class A fails (0xe00002e2), empty unlock sel=9 fails (0xe00002e2).
     uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
     IOExternalMethodArguments lk{devBag, 1, nullptr, 0, nullptr, 0};
@@ -604,6 +1068,39 @@ int main() {
     assert(c->externalMethod(11, &uKbOk) == kIOReturnSuccess && uKbOk.structureOutputSize == 32);
     assert(memcmp(plain, key, 32) == 0);
 
+    // sel=9 (aks_unlock_device, macOS 27.3 ABI: handle, user pointer, length, is-ACM flag; no structure input).
+    auto unlockScalars = [&](int64_t bag, const void *p, uint64_t n, uint64_t isAcm) {
+        uint64_t in[4] = {static_cast<uint64_t>(bag), reinterpret_cast<uintptr_t>(p), n, isAcm};
+        IOExternalMethodArguments a{in, 4, nullptr, 0, nullptr, 0};
+        return c->externalMethod(9, &a);
+    };
+    auto expectState = [&](bool wantLocked, uint32_t wantFails) {
+        native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+        assert(hasPw && locked == wantLocked && fails == wantFails);
+    };
+    const int64_t unlockBags[] = {-3, -501};
+    for (int64_t bag : unlockBags) {
+        assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
+        assert(unlockScalars(bag, nullptr, 0, 0) == (IOReturn)0xe00002e2);
+        expectState(true, 0);
+        assert(unlockScalars(bag, "nope", 4, 0) == (IOReturn)0xe00002ce);
+        expectState(true, 1);
+        assert(unlockScalars(bag, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+        expectState(false, 0);
+    }
+    // Unreadable, malformed and ACM-handle inputs are not passcode guesses: still locked, no failure recorded.
+    assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
+    test_set_fail_copyin(true);
+    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnBadArgument);
+    test_set_fail_copyin(false);
+    assert(unlockScalars(-3, nullptr, sizeof pw - 1, 0) == kIOReturnBadArgument);
+    assert(unlockScalars(-3, pw, 257, 0) == kIOReturnBadArgument);
+    assert(unlockScalars(-3, pw, static_cast<uint64_t>(int64_t{-1}), 0) == kIOReturnBadArgument);
+    const uint8_t acmHandle[16] = {1, 2, 3};
+    assert(unlockScalars(-3, acmHandle, sizeof acmHandle, 1) == (IOReturn)0xe00002c7);
+    expectState(true, 0);
+    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+
     // Verify passcode hook + sel=42 (macOS 27.3 ABI: 5 scalar inputs, packed user buffer in in[2]/in[3]).
     assert(native_aks_verify_passcode_kernel(pw, sizeof pw - 1) == 0);
     assert(native_aks_verify_passcode_kernel(reinterpret_cast<const uint8_t *>("nope"), 4) == (int32_t)0xe00002ce);
@@ -618,6 +1115,17 @@ int main() {
                            reinterpret_cast<uintptr_t>(packedBad), packedBadLen, 0};
     IOExternalMethodArguments vpBad{vpInBad, 5, nullptr, 0, nullptr, 0};
     assert(c->externalMethod(42, &vpBad) == (IOReturn)0xe00002ce);
+    // An ACM handle (in[4] != 0) is not a passcode guess: no failure is recorded.
+    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+    const uint32_t failsBeforeAcm = fails;
+    uint8_t packedAcm[256] = {};
+    size_t packedAcmLen = packVerifyItem(packedAcm, acmHandle, sizeof acmHandle);
+    uint64_t vpInAcm[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
+                           reinterpret_cast<uintptr_t>(packedAcm), packedAcmLen, 1};
+    IOExternalMethodArguments vpAcm{vpInAcm, 5, nullptr, 0, nullptr, 0};
+    assert(c->externalMethod(42, &vpAcm) == (IOReturn)0xe00002c7);
+    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+    assert(fails == failsBeforeAcm);
     // Malformed / copyin failure / per-user checks on sel=42.
     test_set_fail_copyin(true);
     assert(c->externalMethod(42, &vpOk) == kIOReturnBadArgument);
@@ -637,7 +1145,11 @@ int main() {
     uint64_t csBadOld[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>("wrong"), 5,
                              reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0, 0, 0, 0, 0};
     IOExternalMethodArguments csBad{csBadOld, 12, csOut, 1, nullptr, 0};
-    assert(c->externalMethod(15, &csBad) == (IOReturn)0xe00002ce && csBad.scalarOutputCount == 0);
+    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
+    const uint32_t failsBeforeChange = fails;
+    // securityd calls it for a user's keychain, but nothing in the call names the user: once users have entries it must not move the
+    // device passcode to one user's new password, nor charge anyone for a guess.
+    assert(c->externalMethod(15, &csBad) == (IOReturn)0xe00002c7 && csBad.scalarOutputCount == 0);
     // Reject non-zero KEK length.
     uint64_t csKek[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw), sizeof pw - 1,
                           reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0x1000, 32, 0, 0, 0};
@@ -647,7 +1159,17 @@ int main() {
     uint64_t csOk[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw), sizeof pw - 1,
                          reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0, 0, 0, 0, 0};
     IOExternalMethodArguments csOkArgs{csOk, 12, csOut, 1, nullptr, 0};
-    assert(c->externalMethod(15, &csOkArgs) == kIOReturnSuccess && csOkArgs.scalarOutputCount == 1 && csOut[0] == 0);
+    const std::string slotsWithUsers(reinterpret_cast<const char *>(test_get_slot(0)), 4096), otherSlot(reinterpret_cast<const char *>(test_get_slot(1)), 4096);
+    assert(c->externalMethod(15, &csOkArgs) == (IOReturn)0xe00002c7 && csOkArgs.scalarOutputCount == 0);
+    assert(!memcmp(slotsWithUsers.data(), test_get_slot(0), 4096) && !memcmp(otherSlot.data(), test_get_slot(1), 4096));
+    expectState(false, failsBeforeChange);
+    // Not while the version 1 slot from before user 501 got an entry still opens with the present passcode: that takes a restart.
+    auto setDevice = [&] { return native_aks_set_passcode_kernel(pw, sizeof pw - 1, pw2, sizeof pw2 - 1, unixnu::aks_keybag::kKdfArgon2id); };
+    assert(setDevice() == (int32_t)0xe00002d8);
+    assert(native_aks_user_passcode_kernel(1, 501, pw, sizeof pw - 1, 501, pw2, sizeof pw2 - 1) == (int32_t)0xe00002d8);
+    assert(native_aks_keybag_load_slots(test_get_slot(0), test_get_slot(1)) == 0);
+    assert(unlockScalars(-501, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+    assert(setDevice() == 0);
     uint8_t packedNew[256] = {};
     size_t packedNewLen = packVerifyItem(packedNew, pw2, sizeof pw2 - 1);
     uint64_t vpInNew[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
@@ -770,6 +1292,78 @@ int main() {
     IOExternalMethodArguments ls{devBag, 1, lsOut, 1, nullptr, 0};
     assert(c->externalMethod(7, &ls) == kIOReturnSuccess && lsOut[0] == 4);
 
+    // First login of another user on 27.3: applekeystored tries to set the device passcode as if there were none, then unlocks for
+    // that user. The first call must not touch anything, nor count as a guess.
+    const uint8_t pw3[] = "Second-User-27";
+    uint8_t slotsBefore[2][4096];
+    auto keepSlots = [&] { memcpy(slotsBefore[0], test_get_slot(0), 4096); memcpy(slotsBefore[1], test_get_slot(1), 4096); };
+    auto slotsSame = [&] { return !memcmp(slotsBefore[0], test_get_slot(0), 4096) && !memcmp(slotsBefore[1], test_get_slot(1), 4096); };
+    keepSlots();
+    uint64_t csFirst[12] = {0, 0, 0xff, 0, 0, reinterpret_cast<uintptr_t>(pw3), sizeof pw3 - 1, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 6; ++i) {
+        IOExternalMethodArguments csFirstArgs{csFirst, 12, csOut, 1, nullptr, 0};
+        assert(c->externalMethod(15, &csFirstArgs) == (IOReturn)0xe00002ce && csFirstArgs.scalarOutputCount == 0);
+    }
+    assert(slotsSame());
+    expectState(false, 0);
+
+    // The user comes from the handle, or from the caller for a session handle. -501 took over the device passcode (pw) above.
+    using unixnu::aks_keybag::kUidShared;
+    assert(unlockScalars(-501, pw2, sizeof pw2 - 1, 0) == (IOReturn)0xe00002ce);
+    assert(unlockScalars(-501, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+    test_set_caller_uid(501);
+    assert(unlockScalars(-3, pw2, sizeof pw2 - 1, 0) == (IOReturn)0xe00002ce);
+    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+    test_set_caller_uid(0);
+    assert(unlockScalars(-3, pw2, sizeof pw2 - 1, 0) == kIOReturnSuccess);
+
+    // A user of their own, added and changed through the board's root-only entry.
+    auto userOp = [&](uint32_t op, uint32_t authUid, const uint8_t *auth, size_t authLen, uint32_t uid, const uint8_t *next, size_t nextLen) {
+        return static_cast<IOReturn>(native_aks_user_passcode_kernel(op, authUid, auth, authLen, uid, next, nextLen));
+    };
+    assert(userOp(9, 501, pw, sizeof pw - 1, 502, pw3, sizeof pw3 - 1) == kIOReturnBadArgument);
+    for (uint32_t uid : {0u, 1u, 500u}) assert(userOp(2, uid, pw, sizeof pw - 1, 0, nullptr, 0) == kIOReturnBadArgument);
+    assert(userOp(1, 501, pw, sizeof pw - 1, 502, pw3, 0) == kIOReturnBadArgument);
+    g_perUserMode = 0;   // iPadOS knows no users
+    assert(userOp(2, 501, pw, sizeof pw - 1, 0, nullptr, 0) == (IOReturn)0xe00002c7);
+    g_perUserMode = -1;
+    assert(userOp(1, 501, nullptr, 0, 502, pw3, sizeof pw3 - 1) == kIOReturnBadArgument);
+    assert(userOp(1, 501, pw3, sizeof pw3 - 1, 502, pw3, sizeof pw3 - 1) == (IOReturn)0xe00002ce);
+    assert(userOp(1, 501, pw, sizeof pw - 1, 502, pw3, sizeof pw3 - 1) == kIOReturnSuccess);
+    assert(unlockScalars(-502, pw, sizeof pw - 1, 0) == (IOReturn)0xe00002ce);
+    assert(unlockScalars(-502, pw3, sizeof pw3 - 1, 0) == kIOReturnSuccess);
+    assert(native_aks_keybag_load_slots(test_get_slot(0), test_get_slot(1)) == 0);
+    assert(unlockScalars(-501, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
+    assert(userOp(1, 501, pw, sizeof pw - 1, 501, pw2, sizeof pw2 - 1) == kIOReturnSuccess);
+    assert(userOp(2, 501, pw2, sizeof pw2 - 1, 501, nullptr, 0) == kIOReturnSuccess);
+    assert(unlockScalars(-501, pw, sizeof pw - 1, 0) == (IOReturn)0xe00002ce);
+    assert(unlockScalars(-501, pw2, sizeof pw2 - 1, 0) == kIOReturnSuccess);
+    uint32_t uids[16] = {}, pendingMask = 99;
+    bool keeps = true;
+    assert(native_aks_list_passcode_users_kernel(uids, 16, &pendingMask, &keeps) == 3 && pendingMask == 0 && !keeps);
+    const uint32_t wantUids[] = {kUidShared, 501, 502};
+    for (uint32_t want : wantUids) assert(uids[0] == want || uids[1] == want || uids[2] == want);
+
+    // The device passcode cannot be taken away while users have their own.
+    uint64_t csEarly[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1, 0, 0, 0, 0, 0, 0, 0};
+    IOExternalMethodArguments csEarlyArgs{csEarly, 12, csOut, 1, nullptr, 0};
+    assert(c->externalMethod(15, &csEarlyArgs) == (IOReturn)0xe00002c7);
+    for (uint32_t uid = 501; uid <= 502; ++uid) assert(userOp(3, kUidShared, pw2, sizeof pw2 - 1, uid, nullptr, 0) == kIOReturnSuccess);
+
+    // Without users sel=15 is the way to change the passcode.
+    for (const bool back : {false, true}) {
+        const uint8_t *from = back ? pw : pw2, *to = back ? pw2 : pw;
+        const size_t fromLen = back ? sizeof pw - 1 : sizeof pw2 - 1, toLen = back ? sizeof pw2 - 1 : sizeof pw - 1;
+        uint64_t in[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>("wrong"), 5, reinterpret_cast<uintptr_t>(to), toLen, 0, 0, 0, 0, 0};
+        IOExternalMethodArguments wrong{in, 12, csOut, 1, nullptr, 0};
+        assert(c->externalMethod(15, &wrong) == (IOReturn)0xe00002ce && wrong.scalarOutputCount == 0);
+        in[3] = reinterpret_cast<uintptr_t>(from); in[4] = fromLen;
+        csOut[0] = 99;
+        IOExternalMethodArguments change{in, 12, csOut, 1, nullptr, 0};
+        assert(c->externalMethod(15, &change) == kIOReturnSuccess && change.scalarOutputCount == 1 && csOut[0] == 0);
+        assert(unlockScalars(-3, from, fromLen, 0) == (IOReturn)0xe00002ce && unlockScalars(-3, to, toLen, 0) == kIOReturnSuccess);
+    }
+
     // Remove passcode via sel=15 (new_len == 0) -> sel=42 returns NotFound and legacy blob still unwraps.
     uint64_t csRem[12] = {0, 0, 0xff, reinterpret_cast<uintptr_t>(pw2), sizeof pw2 - 1,
                           0, 0, 0, 0, 0, 0, 0};
@@ -788,7 +1382,7 @@ int main() {
 ''')
 
         # 1. Host ASan+UBSan crypto vectors + engine + policy suite
-        flags = ["clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        flags = ["clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Wunused-const-variable", "-Werror",
                  "-DNATIVE_AKS_HOST_TEST=1", "-fsanitize=address,undefined",
                  "-I", str(work), "-I", str(ROOT)]
         subprocess.run([*flags, str(work / "test_vectors_and_engine.cpp"),

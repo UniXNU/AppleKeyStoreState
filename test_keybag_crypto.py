@@ -769,6 +769,39 @@ static void testUserPasscodes() {
         assert(b.engine.commitPasscodeChange(nullptr, b.fresh("second"), b.cb) == kb::kStatusWrongPasscode);
         assert(b.engine.commitPasscodeChange(&old, b.fresh("second"), b.cb) == kb::kStatusNotReady && b.engine.failedAttempts() == 0);
     }
+    {   // The list of users and the kept slot tell the three states apart; keepsVersion1() alone does not.
+        const auto state = [](const UserBag &b) {
+            uint32_t uids[kb::kMaxEntries], pending;
+            const size_t n = b.engine.listUsers(uids, kb::kMaxEntries, pending);
+            const bool onlyShared = n == 1 && uids[0] == shared;
+            assert(onlyShared == !b.engine.hasUsers());
+            return b.engine.keepsVersion1() ? 1 : onlyShared ? 0 : 2;   // waiting for confirmation, not started, complete
+        };
+        // The account's password became "second" while the bag still had "first" and no user had unlocked it in the new format.
+        UserBag b;
+        b.startShared("first");
+        const SavedItem item(b.engine);
+        assert(b.restart() == kb::kStatusSuccess && state(b) == 0);
+        assert(b.unlock("second", 501) == kb::kStatusWrongPasscode && state(b) == 0 && b.engine.isLocked());
+        // The state is refused before the passcode is looked at, so this does not tell whether "second" is the right one.
+        assert(b.set(501, "first", 501, "second") == kb::kStatusNotReady && b.set(501, "second", 501, "third") == kb::kStatusNotReady);
+        assert(b.engine.failedAttempts() == 1);
+        UserBag other;
+        memcpy(other.env.slots, b.env.slots, sizeof other.env.slots);
+        // Way 1: the former password once more, a restart in between, then the change.
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && state(b) == 1 && item.opens(b.engine));
+        assert(b.set(501, "first", 501, "second") == kb::kStatusNotReady);
+        assert(b.restart() == kb::kStatusSuccess && state(b) == 1);
+        assert(b.unlock("first", 501) == kb::kStatusSuccess && state(b) == 2);
+        assert(b.set(501, "first", 501, "second") == kb::kStatusSuccess && b.unlock("second", 501) == kb::kStatusSuccess);
+        assert(b.restart() == kb::kStatusSuccess && state(b) == 2 && b.unlock("second", 501) == kb::kStatusSuccess && item.opens(b.engine));
+        // Way 2: a second user gives the former passcode, which lets the first one in with the password of the account.
+        assert(other.restart() == kb::kStatusSuccess && state(other) == 0);
+        assert(other.verify("first", 502) == kb::kStatusSuccess && state(other) == 1);
+        assert(other.set(502, "first", 501, "second") == kb::kStatusSuccess && other.unlock("second", 501) == kb::kStatusSuccess);
+        assert(other.restart() == kb::kStatusSuccess && state(other) == 1);
+        assert(other.unlock("second", 501) == kb::kStatusSuccess && state(other) == 2 && item.opens(other.engine));
+    }
     for (const auto fault : {MockEnv::kTears, MockEnv::kLandsUnreported}) {
         for (const bool shifted : {false, true}) {   // the version 1 slot is either of the two
             UserBag b;

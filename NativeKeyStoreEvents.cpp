@@ -16,12 +16,14 @@
 //                                                  so loginwindow presents the Lock Screen login UI on wake, while non-empty
 //                                                  passcode calls clear the latch and succeed.
 //   14       aks_get_system                        scalar out: system keybag handle 0 (keybagd then needs no systembag.kb)
-//   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
+//   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot (per-user when the handle names one)
 //   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
-//            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4, sls = lock state (0 unlocked; 3 would be "no passcode").
-//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3, excluding
-//            AKSHandle.systemKeychain = -6) return kIOReturnNotFound so LocalAuthentication verifies the login
-//            password via PAM/OpenDirectory without breaking dasd/ProactiveSupport system keychain queries (-6).
+//            keys ss sls sb sfa sgs sas sgpe srcd sms bh; per-user sfa/sb reflect that user's entry; ss/sls follow its
+//            runtime unlocked state. Per-user support is gated by perUserKeybagEnabled(), independently of the
+//            perUserNotFoundEnabled() compatibility workaround. With the workaround on (default macOS), per-user bag
+//            handles (< -3, excluding AKSHandle.systemKeychain = -6) return kIOReturnNotFound so LocalAuthentication
+//            verifies the login password via PAM/OpenDirectory without breaking dasd/ProactiveSupport (-6). With
+//            aks-user-notfound=0 they return that user's state; -uid names it, -3 follows caller uid, -6 stays device.
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
@@ -50,6 +52,7 @@ extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
 extern "C" int native_aks_per_user_not_found(void) __attribute__((weak_import));
+extern "C" int native_aks_per_user_enabled(void) __attribute__((weak_import));
 extern "C" int native_aks_soft_screen_lock(void) __attribute__((weak_import));
 extern "C" __attribute__((weak)) int native_aks_ref_key_enabled(void) { return -1; }
 extern "C" __attribute__((weak)) int native_aks_keybag_enabled(void) { return -1; }
@@ -80,6 +83,10 @@ extern "C" void native_aks_call(uint32_t selector, int32_t result);
 extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) __attribute__((weak_import));
 extern "C" void native_aks_opened(void);
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
+// The uid of the process whose call is being answered. Without it the session handles mean the device passcode.
+extern "C" uint32_t native_aks_caller_uid(void) __attribute__((weak_import));
+// Whether the caller is LocalAuthentication's lastatus helper, the one consumer of BioUnlocked state.
+extern "C" int native_aks_caller_is_lastatus(void) __attribute__((weak_import));
 
 namespace {
 constexpr uint32_t kSelSaveBag = 3, kSelLoadBag = 6, kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
@@ -98,42 +105,102 @@ constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
+constexpr uint32_t kFirstUserUid = 501;
+constexpr uint32_t kUserOpSet = 1, kUserOpVerify = 2, kUserOpRemove = 3;
 constexpr int32_t kSystemKeychainHandle = -6;         // AKSHandle.systemKeychain (macOS DeviceHandle=6, queried by dasd/ProactiveSupport)
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
 constexpr IOReturn kAksNotPermitted = (IOReturn)0xe00002e2;
 constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;
 volatile uint32_t gSoftDeviceLocked = 0;
+volatile uint32_t gBioUnlockValid = 0;
+volatile uint64_t gBioUnlockDeadlineSec = 0;
+enum { kBioUnlockSlState = 7u, kBioUnlockLifetimeSec = 30u, kBioUnlockTokenFlag = 0x10u };
 unixnu::aks_keybag::KeybagEngine gKeybag;
 using unixnu::aks_crypto::Sha256;
+volatile uint32_t gKeybagLockedSnapshot = 0;
+
+static void publishKeybagLockedSnapshotLocked(void) {
+    const uint32_t locked = (gKeybag.isInitialized() && gKeybag.isLocked()) ? 1u : 0u;
+    __atomic_store_n(&gKeybagLockedSnapshot, locked, __ATOMIC_RELEASE);
+}
 
 struct KeybagLockGuard {
     KeybagLockGuard() { native_aks_keybag_lock(); }
-    ~KeybagLockGuard() { native_aks_keybag_unlock(); }
+    ~KeybagLockGuard() {
+        publishKeybagLockedSnapshotLocked();
+        native_aks_keybag_unlock();
+    }
     KeybagLockGuard(const KeybagLockGuard &) = delete;
     KeybagLockGuard &operator=(const KeybagLockGuard &) = delete;
 };
 
+static bool bio_unlock_active(void) {
+    if (__atomic_load_n(&gBioUnlockValid, __ATOMIC_ACQUIRE) == 0) return false;
+    const uint64_t deadline = __atomic_load_n(&gBioUnlockDeadlineSec, __ATOMIC_ACQUIRE);
+    const uint64_t now = native_aks_keybag_now_seconds();
+    if (deadline && now && now > deadline) {
+        __atomic_store_n(&gBioUnlockValid, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+static void bio_unlock_clear(void) {
+    __atomic_store_n(&gBioUnlockValid, 0u, __ATOMIC_RELEASE);
+}
+
+// BioUnlocked (sls=7) exists for pam_aks's lastatus helper. Other callers that query per-user
+// state during the 30 s window (LocalAuthenticationRemoteService) would see an unknown state and
+// verify the password through MobileKeyBag, whose AKS call this software keybag does not answer.
+static bool caller_is_lastatus(void) {
+    return &native_aks_caller_is_lastatus && native_aks_caller_is_lastatus() != 0;
+}
+
+static bool bio_unlock_visible_to_caller(bool userScoped) {
+    const bool active = bio_unlock_active();
+    if (!active || !userScoped) return active;
+    return caller_is_lastatus();
+}
+
 struct KeybagSnapshot {
     bool initialized = false;
     bool corrupted = false;
-    bool hasPasscode = false;
-    uint8_t salt[unixnu::aks_keybag::kSaltBytes] = {};
-    unixnu::aks_keybag::KdfParams kdf;
+    bool hasPasscode = false, hasUsers = false;
+    uint32_t uid = unixnu::aks_keybag::kUidShared;
+    bool hasEntry = false, hasPending = false;  // for uid
+    uint8_t salt[unixnu::aks_keybag::kSaltBytes] = {}, pendingSalt[unixnu::aks_keybag::kSaltBytes] = {};
+    unixnu::aks_keybag::KdfParams kdf, pendingKdf;
 };
 
-KeybagSnapshot snapshotKeybag() {
+KeybagSnapshot snapshotKeybag(uint32_t uid = unixnu::aks_keybag::kUidShared) {
     KeybagLockGuard guard;
     KeybagSnapshot s;
     s.initialized = gKeybag.isInitialized();
     s.corrupted = gKeybag.isCorrupted();
     s.hasPasscode = gKeybag.hasPasscode();
+    s.hasUsers = gKeybag.hasUsers();
+    s.uid = uid;
     if (s.initialized && s.hasPasscode) {
-        memcpy(s.salt, gKeybag.activeSalt(), sizeof s.salt);
-        s.kdf = gKeybag.activeKdfParams();
+        s.hasEntry = gKeybag.hasPasscodeEntry(uid);
+        memcpy(s.salt, gKeybag.activeSalt(uid), sizeof s.salt);
+        s.kdf = gKeybag.activeKdfParams(uid);
+        s.hasPending = gKeybag.hasPasscodeEntry(uid, true);
+        memcpy(s.pendingSalt, gKeybag.activeSalt(uid, true), sizeof s.pendingSalt);
+        s.pendingKdf = gKeybag.activeKdfParams(uid, true);
     }
     return s;
 }
+
+// One passcode, derived for the present and for the pending entry of a user. Slow: call it outside the keybag lock.
+struct UserKeys {
+    unixnu::aks_keybag::PreparedKey current, pending;
+    bool derive(const unixnu::aks_keybag::KeybagCallbacks &cb, const uint8_t *pass, size_t len, const KeybagSnapshot &snap) {
+        using unixnu::aks_keybag::KeybagEngine;
+        return KeybagEngine::derivePasscodeKey(cb, pass, len, snap.salt, snap.kdf, current) &&
+               (!snap.hasPending || KeybagEngine::derivePasscodeKey(cb, pass, len, snap.pendingSalt, snap.pendingKdf, pending));
+    }
+};
 
 bool keybagModeEnabled() {
     int mode = native_aks_keybag_enabled();
@@ -160,6 +227,23 @@ bool perUserNotFoundEnabled() {
         int mode = native_aks_per_user_not_found();
         if (mode >= 0) return mode > 0;
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return true;
+#else
+    return false;
+#endif
+}
+// Whether per-user keybag handles and entries exist on this platform. Independent of the macOS NotFound compatibility
+// workaround below: macOS has users even while selector 17/31/35 answer NotFound for them.
+bool perUserKeybagEnabled() {
+    if (&native_aks_per_user_enabled) {
+        int mode = native_aks_per_user_enabled();
+        if (mode >= 0) return mode > 0;
+    }
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    uint32_t arg = 0;
+    if (PE_parse_boot_argn("aks-per-user", &arg, sizeof arg)) return arg != 0;
+#endif
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     return true;
 #else
@@ -195,6 +279,30 @@ bool isPerUserBag(uint64_t rawHandle) {
     int32_t bag = 0;
     __builtin_memcpy(&bag, &low, sizeof bag);
     return bag < -3 && bag != kSystemKeychainHandle;
+}
+
+// Whose passcode a call is about. macOS names a user as -uid; loginwindow uses the session handle -3 from the user's own session.
+uint32_t passcodeUid(uint64_t rawHandle) {
+    using unixnu::aks_keybag::kUidShared;
+    if (!perUserKeybagEnabled()) return kUidShared;
+    const int64_t bag = static_cast<int32_t>(static_cast<uint32_t>(rawHandle));
+    if (bag <= -static_cast<int64_t>(kFirstUserUid)) return static_cast<uint32_t>(-bag);
+    // Device/system handles (-6 systemKeychain, -2..-1, 0 and positive) are never session handles.
+    if (bag >= -2 || bag == kSystemKeychainHandle) return kUidShared;
+    // -3 (and unknown negative handles): the session's user through the weak caller-uid hook, otherwise the device bag.
+    if (!&native_aks_caller_uid) return kUidShared;
+    const uint32_t uid = native_aks_caller_uid();
+    return uid >= kFirstUserUid && uid != kUidShared ? uid : kUidShared;
+}
+
+// Whether a handle names a per-user bag whose state queries should be answered for that user.
+bool bagIsUserScoped(uint64_t rawHandle) {
+    using unixnu::aks_keybag::kUidShared;
+    if (!perUserKeybagEnabled()) return false;
+    const int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(rawHandle));
+    if (bag <= -static_cast<int32_t>(kFirstUserUid)) return true;
+    if (bag >= -2 || bag == kSystemKeychainHandle) return false;
+    return passcodeUid(rawHandle) != kUidShared;
 }
 
 // The same identity gives the same key at every boot, or existing keychain items could not be opened again.
@@ -529,6 +637,73 @@ extern "C" int32_t native_aks_remove_passcode_kernel(const uint8_t *oldPass, siz
     return gKeybag.removePasscode(oldPrep, cb);
 }
 
+// The board's root-only way to the users' passcodes: selector 15 names no user. authUid's passcode allows the operation:
+// 1 changes the passcode of uid (authUid == uid) or adds that user, 2 verifies authUid's, 3 removes uid's (kUidShared: the device's).
+extern "C" int32_t native_aks_user_passcode_kernel(uint32_t op, uint32_t authUid, const uint8_t *auth, size_t authLen,
+                                                   uint32_t uid, const uint8_t *next, size_t nextLen) {
+    using unixnu::aks_keybag::KeybagEngine;
+    using unixnu::aks_keybag::kUidShared;
+    if (!keybagModeEnabled() || !perUserKeybagEnabled()) return (int32_t)kAksUnsupported;
+    if ((op != kUserOpSet && op != kUserOpVerify && op != kUserOpRemove) || authUid < kFirstUserUid || !auth || !authLen || authLen > kMaxPasscodeBytes ||
+        (op == kUserOpSet && (uid < kFirstUserUid || uid == kUidShared || !next || !nextLen))) {
+        return (int32_t)kIOReturnBadArgument;
+    }
+    KeybagSnapshot snap = snapshotKeybag(authUid);
+    if (!snap.initialized) return (int32_t)kAksUnsupported;
+    if (snap.corrupted) return (int32_t)kAksNotPermitted;
+    if (!snap.hasEntry) return (int32_t)kAksNotFound;
+    auto cb = makeKeybagCallbacks();
+    UserKeys keys;
+    if (!keys.derive(cb, auth, authLen, snap)) return (int32_t)kAksError;
+    unixnu::aks_keybag::PreparedKey nextKey;
+    if (op == kUserOpSet) {
+        uint8_t salt[unixnu::aks_keybag::kSaltBytes];
+        if (!cb.randomBytes(cb.ctx, salt, sizeof salt)) return (int32_t)kAksError;
+        if (!KeybagEngine::derivePasscodeKey(cb, next, nextLen, salt, unixnu::aks_keybag::KdfParams{}, nextKey)) return (int32_t)kIOReturnBadArgument;
+    }
+    KeybagLockGuard guard;
+    if (op == kUserOpSet) return gKeybag.setUserPasscode(authUid, keys.current, &keys.pending, uid, nextKey, cb);
+    if (op == kUserOpRemove) return gKeybag.removeUserPasscode(authUid, keys.current, &keys.pending, uid, cb);
+    return gKeybag.verifyWithPrepared(keys.current, cb, authUid, &keys.pending);
+}
+
+// Selector 15 on a per-user bag handle: changes that user's passcode with their current passcode.
+static int32_t changeUserPasscodeByHandle(uint32_t uid, const uint8_t *oldPass, size_t oldLen,
+                                          const uint8_t *newPass, size_t newLen) {
+    using unixnu::aks_keybag::KeybagEngine;
+    if (!keybagModeEnabled()) return (int32_t)kAksUnsupported;
+    if (!oldPass || !oldLen || !newPass || !newLen) return (int32_t)kIOReturnBadArgument;
+    KeybagSnapshot snap = snapshotKeybag(uid);
+    if (!snap.initialized) return (int32_t)kAksUnsupported;
+    if (snap.corrupted) return (int32_t)kAksNotPermitted;
+    if (!snap.hasPasscode) return (int32_t)kAksNotFound;
+    auto cb = makeKeybagCallbacks();
+    unixnu::aks_keybag::PreparedKey oldPrep, oldPending;
+    if (!KeybagEngine::derivePasscodeKey(cb, oldPass, oldLen, snap.salt, snap.kdf, oldPrep))
+        return (int32_t)kAksError;
+    if (snap.hasPending &&
+        !KeybagEngine::derivePasscodeKey(cb, oldPass, oldLen, snap.pendingSalt, snap.pendingKdf, oldPending))
+        return (int32_t)kAksError;
+    uint8_t newSalt[unixnu::aks_keybag::kSaltBytes];
+    if (!cb.randomBytes(cb.ctx, newSalt, sizeof newSalt)) return (int32_t)kAksError;
+    unixnu::aks_keybag::KdfParams kp;
+    kp.id = unixnu::aks_keybag::kKdfArgon2id;
+    unixnu::aks_keybag::PreparedKey newPrep;
+    if (!KeybagEngine::derivePasscodeKey(cb, newPass, newLen, newSalt, kp, newPrep)) {
+        unixnu::aks_crypto::wipeMemory(newSalt, sizeof newSalt);
+        return (int32_t)kIOReturnBadArgument;
+    }
+    unixnu::aks_crypto::wipeMemory(newSalt, sizeof newSalt);
+    KeybagLockGuard guard;
+    return gKeybag.setUserPasscode(uid, oldPrep, snap.hasPending ? &oldPending : nullptr, uid, newPrep, cb);
+}
+
+extern "C" size_t native_aks_list_passcode_users_kernel(uint32_t *uids, size_t capacity, uint32_t *pendingMask, bool *keepsVersion1) {
+    KeybagLockGuard guard;
+    *keepsVersion1 = gKeybag.keepsVersion1();
+    return gKeybag.listUsers(uids, capacity, *pendingMask);
+}
+
 extern "C" int32_t native_aks_enroll_ownership_kernel(const uint8_t tag[32]) {
     if (!keybagModeEnabled()) return (int32_t)kAksUnsupported;
     auto cb = makeKeybagCallbacks();
@@ -546,18 +721,66 @@ extern "C" void native_aks_query_keybag_state(bool *hasPasscodeOut, bool *locked
     if (blockedSecOut) *blockedSecOut = gKeybag.isInitialized() ? gKeybag.blockedRemainingSec(cb) : 0u;
 }
 
-extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
+// Lock-free lock-state read for power-button/input paths: never waits on the keybag mutex.
+// Refreshed by every KeybagLockGuard release after any state query or mutation.
+extern "C" int native_aks_keybag_locked_fast(void) {
+    return __atomic_load_n(&gKeybagLockedSnapshot, __ATOMIC_ACQUIRE) != 0u;
+}
+
+// Called from the root-only fingerprint control channel after a real forUnlock
+// Touch ID match. Re-unlocks the software keybag with the cached master key and
+// reports sls=7 (BioUnlocked) with the mesa token bit until consumed/timed out.
+extern "C" int native_aks_bio_unlocked(void) {
+    if (!keybagModeEnabled()) return (int)kAksUnsupported;
+    KeybagLockGuard guard;
+    if (!gKeybag.isInitialized() || gKeybag.isCorrupted()) return (int)kAksNotPermitted;
+    if (!gKeybag.hasPasscode()) {
+        __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+        bio_unlock_clear();
+        return (int)kIOReturnSuccess;
+    }
+    if (!gKeybag.canBioUnlock()) return (int)kAksNotPermitted;
+    if (gKeybag.canBioUnlock()) {
+        const int32_t rc = gKeybag.unlockWithBioMaster();
+        if (rc != unixnu::aks_keybag::kStatusSuccess) return (int)kAksNotPermitted;
+    } else if (gKeybag.isLocked()) {
+        return (int)kAksNotPermitted;
+    }
+    const uint64_t now = native_aks_keybag_now_seconds();
+    __atomic_store_n(&gBioUnlockDeadlineSec, now ? now + kBioUnlockLifetimeSec : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBioUnlockValid, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+    return (int)kIOReturnSuccess;
+}
+
+static size_t encodeStateInternal(uint8_t *out, size_t capacity, uint32_t lockState, bool userScoped, uint32_t uid,
+                                  bool bioUnlock) {
     uint32_t flags = kStateFlags;
     uint32_t sls = lockState;
+    uint32_t sfa = 0, sb = 0;
     if (keybagModeEnabled()) {
+        auto cb = makeKeybagCallbacks();
         KeybagLockGuard guard;
         if (gKeybag.isInitialized()) {
-            flags = gKeybag.stateFlags();
-            sls = gKeybag.lockState();
+            if (userScoped) {
+                flags = gKeybag.stateFlagsFor(uid);
+                sls = gKeybag.lockStateFor(uid);
+                sfa = gKeybag.failedAttempts(uid);
+                sb = gKeybag.blockedRemainingSec(cb, uid);
+            } else {
+                flags = gKeybag.stateFlags();
+                sls = gKeybag.lockState();
+                sfa = gKeybag.failedAttempts();
+                sb = gKeybag.blockedRemainingSec(cb);
+            }
         }
     }
+    if (bioUnlock) {
+        sls = kBioUnlockSlState;
+        flags |= kBioUnlockTokenFlag;
+    }
     struct Entry { const char *key; uint64_t value; };
-    const Entry entries[] = {{"ss", flags}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+    const Entry entries[] = {{"ss", flags}, {"sls", sls}, {"sb", sb}, {"sfa", sfa}, {"sgs", 0},
                              {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
     size_t total = 0;
     for (const Entry &e : entries) total += entrySize(e.key, e.value);
@@ -567,9 +790,17 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
     return w.ok ? w.n : 0;
 }
 
+extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
+    return encodeStateInternal(out, capacity, lockState, false, unixnu::aks_keybag::kUidShared, bio_unlock_active());
+}
+
+extern "C" size_t native_aks_encode_state_user(uint8_t *out, size_t capacity, uint32_t lockState, uint32_t uid) {
+    return encodeStateInternal(out, capacity, lockState, true, uid, bio_unlock_visible_to_caller(true));
+}
+
 // DER SET matching macOS 27.3 _aks_get_internal_state (selector 142) schema.
-extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity, uint32_t lockState,
-                                                   const uint8_t *userUuid16) {
+static size_t encodeInternalStateInternal(uint8_t *out, size_t capacity, uint32_t lockState,
+                                          const uint8_t *userUuid16, bool userScoped, uint32_t uid) {
     uint32_t flags = kStateFlags;
     uint32_t sls = lockState;
     uint32_t sfa = 0, sb = 0;
@@ -577,11 +808,22 @@ extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity
         auto cb = makeKeybagCallbacks();
         KeybagLockGuard guard;
         if (gKeybag.isInitialized()) {
-            flags = gKeybag.stateFlags();
-            sls = gKeybag.lockState();
-            sfa = gKeybag.failedAttempts();
-            sb = gKeybag.blockedRemainingSec(cb);
+            if (userScoped) {
+                flags = gKeybag.stateFlagsFor(uid);
+                sls = gKeybag.lockStateFor(uid);
+                sfa = gKeybag.failedAttempts(uid);
+                sb = gKeybag.blockedRemainingSec(cb, uid);
+            } else {
+                flags = gKeybag.stateFlags();
+                sls = gKeybag.lockState();
+                sfa = gKeybag.failedAttempts();
+                sb = gKeybag.blockedRemainingSec(cb);
+            }
         }
+    }
+    if (bio_unlock_active()) {
+        sls = kBioUnlockSlState;
+        flags |= kBioUnlockTokenFlag;
     }
     struct Entry { const char *key; uint64_t value; };
     const Entry entries[] = {
@@ -598,6 +840,16 @@ extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity
     for (const Entry &e : entries) putIntEntry(w, e.key, e.value);
     if (userUuid16) putOctetEntry(w, "uuuid", userUuid16, 16);
     return w.ok ? w.n : 0;
+}
+
+extern "C" size_t native_aks_encode_internal_state(uint8_t *out, size_t capacity, uint32_t lockState,
+                                                   const uint8_t *userUuid16) {
+    return encodeInternalStateInternal(out, capacity, lockState, userUuid16, false, unixnu::aks_keybag::kUidShared);
+}
+
+extern "C" size_t native_aks_encode_internal_state_user(uint8_t *out, size_t capacity, uint32_t lockState,
+                                                        const uint8_t *userUuid16, uint32_t uid) {
+    return encodeInternalStateInternal(out, capacity, lockState, userUuid16, true, uid);
 }
 
 // DER SET matching macOS 27.3 _aks_fv_get_blob_state (selector 85) schema (13 keys).
@@ -670,6 +922,7 @@ public:
             break;
         case kSelLockDevice:
         case kSelLockDeviceNow: {
+            bio_unlock_clear();
             const bool kbActive = keybagModeEnabled();
             KeybagSnapshot snap = kbActive ? snapshotKeybag() : KeybagSnapshot{};
             const bool useKb = kbActive && snap.initialized && snap.hasPasscode;
@@ -678,13 +931,16 @@ public:
                 rc = kIOReturnBadArgument;
                 break;
             }
-            if (isPerUserBag(args->scalarInput[0])) {
-                rc = perUserNotFoundEnabled() ? kAksNotFound : kAksUnsupported;
-                break;
+            const uint64_t handle = args->scalarInput[0];
+            if (isPerUserBag(handle)) {
+                if (!perUserKeybagEnabled()) { rc = kAksUnsupported; break; }
+                if (perUserNotFoundEnabled()) { rc = kAksNotFound; break; }
             }
             if (useKb) {
                 KeybagLockGuard guard;
-                rc = static_cast<IOReturn>(gKeybag.lock());
+                // aks_lock_device: only an explicit -uid bag locks one user entry; the session/device handle -3 locks the device.
+                rc = static_cast<IOReturn>(isPerUserBag(handle) ? gKeybag.lockUser(passcodeUid(handle))
+                                                               : gKeybag.lock());
                 if (rc == kIOReturnSuccess) __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
                 break;
             }
@@ -695,25 +951,54 @@ public:
         case kSelUnlockDevice: {
             args->scalarOutputCount = 0;
             if (keybagModeEnabled()) {
-                KeybagSnapshot snap = snapshotKeybag();
+                KeybagSnapshot snap = snapshotKeybag(passcodeUid(args->scalarInput && args->scalarInputCount ? args->scalarInput[0] : 0));
                 if (snap.initialized && snap.hasPasscode) {
                     const uint8_t *pass = static_cast<const uint8_t *>(args->structureInput);
-                    const size_t passLen = args->structureInputSize;
+                    size_t passLen = args->structureInputSize;
+                    uint8_t passBuf[kMaxPasscodeBytes];
+                    const bool scalarPass = (!pass || passLen == 0u) && args->scalarInput &&
+                                            args->scalarInputCount >= 3 && args->scalarInput[2] != 0;
+                    if (scalarPass) {
+                        if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {
+                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.
+                            rc = kAksUnsupported;
+                            break;
+                        }
+                        if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {
+                            rc = kIOReturnBadArgument;
+                            break;
+                        }
+                        passLen = static_cast<size_t>(args->scalarInput[2]);
+                        if (native_aks_keybag_copyin(args->scalarInput[1], passBuf, passLen) != 0) {
+                            unixnu::aks_crypto::wipeMemory(passBuf, sizeof passBuf);
+                            rc = kIOReturnBadArgument;
+                            break;
+                        }
+                        pass = passBuf;
+                    }
                     if (!pass || passLen == 0u) {
                         KeybagLockGuard guard;
-                        rc = gKeybag.isLocked() ? kAksNotPermitted : kIOReturnSuccess;
+                        rc = gKeybag.isLocked(snap.uid) ? kAksNotPermitted : kIOReturnSuccess;
+                        if (rc == kIOReturnSuccess) {
+                            bio_unlock_clear();
+                            __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+                        }
                         break;
                     }
                     auto cb = makeKeybagCallbacks();
-                    unixnu::aks_keybag::PreparedKey prep;
-                    if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
-                            cb, pass, passLen, snap.salt, snap.kdf, prep)) {
-                        rc = kIOReturnBadArgument;
+                    UserKeys keys;
+                    const bool derived = snap.hasEntry && keys.derive(cb, pass, passLen, snap);
+                    if (scalarPass) unixnu::aks_crypto::wipeMemory(passBuf, sizeof passBuf);
+                    if (!derived) {
+                        rc = snap.hasEntry ? kIOReturnBadArgument : kAksNotFound;
                         break;
                     }
                     KeybagLockGuard guard;
-                    rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(prep, cb));
-                    if (rc == kIOReturnSuccess) __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+                    rc = static_cast<IOReturn>(gKeybag.unlockWithPrepared(keys.current, cb, snap.uid, &keys.pending));
+                    if (rc == kIOReturnSuccess) {
+                        bio_unlock_clear();
+                        __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+                    }
                     break;
                 }
             }
@@ -743,10 +1028,16 @@ public:
                      ? kIOReturnSuccess : kIOReturnBadArgument;
             if (rc == kIOReturnSuccess) {
                 uint64_t outFlags = kUnlockedSinceBoot;
+                const uint64_t handle = args->scalarInput[0];
                 if (keybagModeEnabled()) {
                     KeybagLockGuard guard;
-                    if (gKeybag.isInitialized()) outFlags = static_cast<uint64_t>(gKeybag.stateFlags());
+                    if (gKeybag.isInitialized()) {
+                        outFlags = static_cast<uint64_t>(bagIsUserScoped(handle)
+                            ? gKeybag.stateFlagsFor(passcodeUid(handle))
+                            : gKeybag.stateFlags());
+                    }
                 }
+                if (bio_unlock_active()) outFlags |= kBioUnlockTokenFlag;
                 args->scalarOutput[0] = outFlags;
             }
             break;
@@ -757,12 +1048,18 @@ public:
                 rc = kIOReturnBadArgument;
                 break;
             }
-            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
+            const uint64_t handle = args->scalarInputCount == 1 ? args->scalarInput[0] : 0;
+            const bool perUserHandle = args->scalarInputCount == 1 && isPerUserBag(handle);
+            const bool userScoped = args->scalarInputCount == 1 && bagIsUserScoped(handle);
+            const bool bioUnlock = bio_unlock_visible_to_caller(userScoped || perUserHandle);
+            if (perUserHandle && perUserNotFoundEnabled() && !bioUnlock) {
                 rc = kAksNotFound;
                 break;
             }
             uint8_t der[160];
-            size_t n = native_aks_encode_state(der, sizeof der, native_aks_lock_state());
+            const size_t n = encodeStateInternal(der, sizeof der, native_aks_lock_state(), userScoped,
+                                                 userScoped ? passcodeUid(handle) : unixnu::aks_keybag::kUidShared,
+                                                 bioUnlock);
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
             break;
@@ -808,9 +1105,10 @@ public:
                 rc = kIOReturnBadArgument;
                 break;
             }
-            if (isPerUserBag(args->scalarInput[0])) {
-                rc = perUserNotFoundEnabled() ? kAksNotFound : kAksUnsupported;
-                break;
+            const uint64_t handle = args->scalarInput[0];
+            if (isPerUserBag(handle)) {
+                if (!perUserKeybagEnabled()) { rc = kAksUnsupported; break; }
+                if (perUserNotFoundEnabled()) { rc = kAksNotFound; break; }
             }
             // Reject KEK-based secret changes (unsupported without hardware SEP).
             if (args->scalarInput[8] != 0) {
@@ -852,6 +1150,13 @@ public:
             }
             if (newLen == 0) {
                 rc = static_cast<IOReturn>(native_aks_remove_passcode_kernel(oldBuf, oldLen));
+            } else if (bagIsUserScoped(handle)) {
+                rc = static_cast<IOReturn>(changeUserPasscodeByHandle(
+                    passcodeUid(handle), oldBuf, oldLen, newBuf, newLen));
+            } else if (oldLen != 0 && snapshotKeybag().hasUsers) {
+                // securityd changes the passcode with a user's keychain, but handle 0 does not say whose, and the device passcode would
+                // follow that user. securityd goes on after a failure; the board changes a user's passcode.
+                rc = kAksUnsupported;
             } else {
                 rc = static_cast<IOReturn>(native_aks_set_passcode_kernel(
                     oldBuf, oldLen, newBuf, newLen, unixnu::aks_keybag::kKdfArgon2id));
@@ -876,19 +1181,23 @@ public:
                 rc = kAksNotFound;
                 break;
             }
-            KeybagSnapshot snap = snapshotKeybag();
+            KeybagSnapshot snap = snapshotKeybag(passcodeUid(args->scalarInput[0]));
             if (!snap.initialized) break;
             if (snap.corrupted) {
                 rc = kAksNotPermitted;
                 break;
             }
-            if (!snap.hasPasscode) {
+            if (!snap.hasPasscode || !snap.hasEntry) {
                 rc = kAksNotFound;
                 break;
             }
+            // MKBVerifyACMPasswordWithContext sets input[4]: item 0 is still the typed passcode and item 1 carries
+            // the ACM data. Verify item 0; on mismatch report Unsupported without counting a passcode guess, so a
+            // caller that passes an ACM handle in item 0 does not consume the user's failed attempts.
+            const bool withAcm = args->scalarInput[4] != 0;
             const uint64_t packedAddr = args->scalarInput[2];
             const uint64_t packedLen = args->scalarInput[3];
-            if (packedAddr == 0 || packedLen < 4u || packedLen > kMaxPackedVerifyBytes) {
+            if (packedAddr == 0 || packedLen < 8u || packedLen > kMaxPackedVerifyBytes) {
                 rc = kIOReturnBadArgument;
                 break;
             }
@@ -899,28 +1208,55 @@ public:
                 rc = kIOReturnBadArgument;
                 break;
             }
-            // Item 0 format: little-endian u32 length followed by payload bytes padded to 4 bytes.
-            const uint32_t passLen = static_cast<uint32_t>(packed[0]) |
-                                     (static_cast<uint32_t>(packed[1]) << 8) |
-                                     (static_cast<uint32_t>(packed[2]) << 16) |
-                                     (static_cast<uint32_t>(packed[3]) << 24);
-            if (passLen == 0u || passLen > kMaxPasscodeBytes ||
-                static_cast<uint64_t>(4u) + passLen > packedLen) {
+            // _aks_pack_data layout: LE u32 item count, then per item LE u32 length + payload padded to 4 bytes.
+            // Item 0 is the typed passcode; an optional item 1 carries ACM data for the with-ACM call.
+            const uint32_t itemCount = static_cast<uint32_t>(packed[0]) |
+                                       (static_cast<uint32_t>(packed[1]) << 8) |
+                                       (static_cast<uint32_t>(packed[2]) << 16) |
+                                       (static_cast<uint32_t>(packed[3]) << 24);
+            const uint32_t passLen = static_cast<uint32_t>(packed[4]) |
+                                     (static_cast<uint32_t>(packed[5]) << 8) |
+                                     (static_cast<uint32_t>(packed[6]) << 16) |
+                                     (static_cast<uint32_t>(packed[7]) << 24);
+            if (itemCount == 0u || passLen == 0u || passLen > kMaxPasscodeBytes ||
+                static_cast<uint64_t>(8u) + passLen > packedLen) {
+                unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            // PAM treats the passcode as a C string. The password sheet's LACSecureData can include a NUL
+            // terminator and padding after it; truncate at the first NUL before deriving the key.
+            uint32_t passHash = 2166136261u;
+            for (uint32_t i = 0; i < passLen; ++i) {
+                passHash ^= packed[8u + i];
+                passHash *= 16777619u;
+            }
+            size_t passLenEff = passLen;
+            for (uint32_t i = 0; i < passLen; ++i) {
+                if (packed[8u + i] == 0u) { passLenEff = i; break; }
+            }
+            if (passLenEff == 0u) {
                 unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
                 rc = kIOReturnBadArgument;
                 break;
             }
             auto cb = makeKeybagCallbacks();
-            unixnu::aks_keybag::PreparedKey prep;
-            const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
-                cb, packed + 4, passLen, snap.salt, snap.kdf, prep);
+            UserKeys keys;
+            const bool derived = keys.derive(cb, packed + 8, passLenEff, snap);
             unixnu::aks_crypto::wipeMemory(packed, sizeof packed);
             if (!derived) {
                 rc = kIOReturnBadArgument;
                 break;
             }
             KeybagLockGuard guard;
-            rc = static_cast<IOReturn>(gKeybag.verifyWithPrepared(prep, cb));
+            int32_t verified = gKeybag.verifyWithPrepared(keys.current, cb, snap.uid, &keys.pending, !withAcm);
+            if (verified != unixnu::aks_keybag::kStatusSuccess && &native_aks_call_detail) {
+                // Keep the failed call's raw item-0 length and non-reversible FNV hash in the diagnostic ring
+                // (selector 0x4000 + length) so the caller's passcode data can be identified without logging it.
+                native_aks_call_detail(0x4000u + passLen, 1u, passHash, verified);
+            }
+            if (withAcm && verified == unixnu::aks_keybag::kStatusWrongPasscode) verified = kAksUnsupported;
+            rc = static_cast<IOReturn>(verified);
             break;
         }
         case kSelSaveBag: {
@@ -1217,7 +1553,8 @@ public:
                 rc = kIOReturnBadArgument;
                 break;
             }
-            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
+            const uint64_t handle = args->scalarInputCount == 1 ? args->scalarInput[0] : 0;
+            if (args->scalarInputCount == 1 && isPerUserBag(handle) && perUserNotFoundEnabled()) {
                 rc = kAksNotFound;
                 break;
             }
@@ -1231,7 +1568,10 @@ public:
                 unixnu::aks_crypto::wipeMemory(key, sizeof key);
             }
             uint8_t der[384];
-            size_t n = native_aks_encode_internal_state(der, sizeof der, native_aks_lock_state(), up);
+            const bool userScoped = args->scalarInputCount == 1 && bagIsUserScoped(handle);
+            const size_t n = userScoped
+                ? native_aks_encode_internal_state_user(der, sizeof der, native_aks_lock_state(), up, passcodeUid(handle))
+                : native_aks_encode_internal_state(der, sizeof der, native_aks_lock_state(), up);
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
             break;

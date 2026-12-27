@@ -114,6 +114,7 @@ extern bool g_haveIdentity;
 extern unsigned g_refused, g_opened, g_calls, g_detailCalls;
 extern uint32_t g_lockState;
 extern int g_perUserNotFoundMode;
+extern int g_perUserEnabledMode;
 extern int g_softScreenLockMode;
 extern int g_refKeyMode;
 extern DetailEvent g_lastDetail;
@@ -127,6 +128,7 @@ bool g_haveIdentity = true;
 unsigned g_refused = 0, g_opened = 0, g_calls = 0, g_detailCalls = 0;
 uint32_t g_lockState = 0;
 int g_perUserNotFoundMode = -1;
+int g_perUserEnabledMode = -1;
 int g_softScreenLockMode = -1;
 int g_refKeyMode = -1;
 DetailEvent g_lastDetail = {};
@@ -137,8 +139,11 @@ extern "C" void native_keyevents_open_refused(void) { ++g_refused; }
 extern "C" void native_aks_opened(void) { ++g_opened; }
 extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
 extern "C" int native_aks_per_user_not_found(void) { return g_perUserNotFoundMode; }
+extern "C" int native_aks_per_user_enabled(void) { return g_perUserEnabledMode; }
 extern "C" int native_aks_soft_screen_lock(void) { return g_softScreenLockMode; }
 extern "C" int native_aks_ref_key_enabled(void) { return g_refKeyMode; }
+extern "C" uint32_t native_aks_caller_uid(void) { return 0; }
+extern "C" int native_aks_caller_is_lastatus(void) { return 0; }
 extern "C" void native_aks_call_detail(uint32_t sel, uint32_t inCount, uint64_t in0, int32_t rc) {
     ++g_detailCalls;
     g_lastDetail = {sel, inCount, in0, rc};
@@ -871,8 +876,10 @@ int main() {
                     "-o", str(work / "test_full")], check=True)
     subprocess.run([str(work / "test_full")], check=True)
 
-    weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_soft_screen_lock",
-                  "-Wl,-U,_native_aks_call_detail"]
+    weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_per_user_enabled",
+                  "-Wl,-U,_native_aks_soft_screen_lock",
+                  "-Wl,-U,_native_aks_call_detail", "-Wl,-U,_native_aks_caller_uid",
+                  "-Wl,-U,_native_aks_caller_is_lastatus"]
     for osx in (1, 0):
         out_bin = work / f"test_minimal_{osx}"
         subprocess.run([*common_flags, f"-DXNU_TARGET_OS_OSX={osx}", *weak_flags,

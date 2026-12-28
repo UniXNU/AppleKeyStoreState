@@ -52,7 +52,7 @@ extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
 extern "C" int native_aks_per_user_not_found(void) __attribute__((weak_import));
-extern "C" int native_aks_per_user_enabled(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) int native_aks_per_user_enabled(void) { return -1; }
 extern "C" int native_aks_soft_screen_lock(void) __attribute__((weak_import));
 extern "C" __attribute__((weak)) int native_aks_ref_key_enabled(void) { return -1; }
 extern "C" __attribute__((weak)) int native_aks_keybag_enabled(void) { return -1; }
@@ -84,9 +84,9 @@ extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_cou
 extern "C" void native_aks_opened(void);
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 // The uid of the process whose call is being answered. Without it the session handles mean the device passcode.
-extern "C" uint32_t native_aks_caller_uid(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) uint32_t native_aks_caller_uid(void) { return unixnu::aks_keybag::kUidShared; }
 // Whether the caller is LocalAuthentication's lastatus helper, the one consumer of BioUnlocked state.
-extern "C" int native_aks_caller_is_lastatus(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) int native_aks_caller_is_lastatus(void) { return 0; }
 
 namespace {
 constexpr uint32_t kSelSaveBag = 3, kSelLoadBag = 6, kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
@@ -154,7 +154,7 @@ static void bio_unlock_clear(void) {
 // state during the 30 s window (LocalAuthenticationRemoteService) would see an unknown state and
 // verify the password through MobileKeyBag, whose AKS call this software keybag does not answer.
 static bool caller_is_lastatus(void) {
-    return &native_aks_caller_is_lastatus && native_aks_caller_is_lastatus() != 0;
+    return native_aks_caller_is_lastatus() != 0;
 }
 
 static bool bio_unlock_visible_to_caller(bool userScoped) {
@@ -236,10 +236,8 @@ bool perUserNotFoundEnabled() {
 // Whether per-user keybag handles and entries exist on this platform. Independent of the macOS NotFound compatibility
 // workaround below: macOS has users even while selector 17/31/35 answer NotFound for them.
 bool perUserKeybagEnabled() {
-    if (&native_aks_per_user_enabled) {
-        int mode = native_aks_per_user_enabled();
-        if (mode >= 0) return mode > 0;
-    }
+    int mode = native_aks_per_user_enabled();
+    if (mode >= 0) return mode > 0;
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
     uint32_t arg = 0;
     if (PE_parse_boot_argn("aks-per-user", &arg, sizeof arg)) return arg != 0;
@@ -290,7 +288,6 @@ uint32_t passcodeUid(uint64_t rawHandle) {
     // Device/system handles (-6 systemKeychain, -2..-1, 0 and positive) are never session handles.
     if (bag >= -2 || bag == kSystemKeychainHandle) return kUidShared;
     // -3 (and unknown negative handles): the session's user through the weak caller-uid hook, otherwise the device bag.
-    if (!&native_aks_caller_uid) return kUidShared;
     const uint32_t uid = native_aks_caller_uid();
     return uid >= kFirstUserUid && uid != kUidShared ? uid : kUidShared;
 }

@@ -54,6 +54,7 @@ extern "C" uint32_t native_aks_lock_state(void);
 extern "C" int native_aks_per_user_not_found(void) __attribute__((weak_import));
 extern "C" __attribute__((weak)) int native_aks_per_user_enabled(void) { return -1; }
 extern "C" int native_aks_soft_screen_lock(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) int native_aks_no_passcode_unlocked(void) { return -1; }
 extern "C" __attribute__((weak)) int native_aks_ref_key_enabled(void) { return -1; }
 extern "C" __attribute__((weak)) int native_aks_keybag_enabled(void) { return -1; }
 extern "C" __attribute__((weak)) int native_aks_passcode_reset(void) { return -1; }
@@ -258,6 +259,24 @@ bool softScreenLockEnabled() {
 #else
     return false;
 #endif
+}
+// Optional reporting for a software keybag without a stored passcode (e.g. a seeded macOS account).
+// With this enabled such a bag reports the normal unlocked state (selector 7 = unlocked-since-boot,
+// sls = 0) instead of NO_PIN / lock-disabled, so LocalAuthentication falls back to PAM/OpenDirectory
+// for the login password instead of PasscodeNotSet, and touch unlock can still issue a BioUnlock token.
+// Off by default; enabled with the weak native_aks_no_passcode_unlocked() hook or aks-nopass-unlocked=1.
+bool noPasscodeUnlockedEnabled() {
+    int mode = native_aks_no_passcode_unlocked();
+    if (mode >= 0) return mode > 0;
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    uint32_t arg = 0;
+    if (PE_parse_boot_argn("aks-nopass-unlocked", &arg, sizeof arg)) return arg != 0;
+#endif
+    return false;
+}
+static bool noPasscodeUnlockedActive() {
+    return noPasscodeUnlockedEnabled() && gKeybag.isInitialized() && !gKeybag.hasPasscode() &&
+           !gKeybag.isCorrupted();
 }
 bool refKeyEnabled() {
     int mode = native_aks_ref_key_enabled();
@@ -732,8 +751,14 @@ extern "C" int native_aks_bio_unlocked(void) {
     KeybagLockGuard guard;
     if (!gKeybag.isInitialized() || gKeybag.isCorrupted()) return (int)kAksNotPermitted;
     if (!gKeybag.hasPasscode()) {
+        if (noPasscodeUnlockedEnabled()) {
+            const uint64_t now = native_aks_keybag_now_seconds();
+            __atomic_store_n(&gBioUnlockDeadlineSec, now ? now + kBioUnlockLifetimeSec : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gBioUnlockValid, 1u, __ATOMIC_RELEASE);
+        } else {
+            bio_unlock_clear();
+        }
         __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
-        bio_unlock_clear();
         return (int)kIOReturnSuccess;
     }
     if (!gKeybag.canBioUnlock()) return (int)kAksNotPermitted;
@@ -769,6 +794,12 @@ static size_t encodeStateInternal(uint8_t *out, size_t capacity, uint32_t lockSt
                 sls = gKeybag.lockState();
                 sfa = gKeybag.failedAttempts();
                 sb = gKeybag.blockedRemainingSec(cb);
+            }
+            if (noPasscodeUnlockedActive()) {
+                flags = kStateUnlockedSinceBoot;
+                sls = kLockUnlocked;
+                sfa = 0;
+                sb = 0;
             }
         }
     }
@@ -815,6 +846,12 @@ static size_t encodeInternalStateInternal(uint8_t *out, size_t capacity, uint32_
                 sls = gKeybag.lockState();
                 sfa = gKeybag.failedAttempts();
                 sb = gKeybag.blockedRemainingSec(cb);
+            }
+            if (noPasscodeUnlockedActive()) {
+                flags = kStateUnlockedSinceBoot;
+                sls = kLockUnlocked;
+                sfa = 0;
+                sb = 0;
             }
         }
     }
@@ -1032,6 +1069,7 @@ public:
                         outFlags = static_cast<uint64_t>(bagIsUserScoped(handle)
                             ? gKeybag.stateFlagsFor(passcodeUid(handle))
                             : gKeybag.stateFlags());
+                        if (noPasscodeUnlockedActive()) outFlags = kStateUnlockedSinceBoot;
                     }
                 }
                 if (bio_unlock_active()) outFlags |= kBioUnlockTokenFlag;

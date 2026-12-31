@@ -974,10 +974,13 @@ extern "C" int native_aks_per_user_enabled(void) { return g_perUserEnabled; }
 extern "C" {
 static uint32_t gCallerUid = 0;
 static int gCallerIsLastatus = 0;
+static int gNoPasscodeUnlocked = 0;
 void test_set_caller_uid(uint32_t uid) { gCallerUid = uid; }
 void test_set_caller_is_lastatus(int value) { gCallerIsLastatus = value; }
+void test_set_no_passcode_unlocked(int value) { gNoPasscodeUnlocked = value; }
 uint32_t native_aks_caller_uid(void) { return gCallerUid; }
 int native_aks_caller_is_lastatus(void) { return gCallerIsLastatus; }
+int native_aks_no_passcode_unlocked(void) { return gNoPasscodeUnlocked; }
 const uint8_t *test_get_slot(uint32_t idx) { return gDisk[idx]; }
 void native_aks_keybag_lock(void) { gKbMutex.lock(); }
 void native_aks_keybag_unlock(void) { gKbMutex.unlock(); }
@@ -1030,6 +1033,7 @@ extern "C" const uint8_t *test_get_slot(uint32_t idx);
 extern "C" void test_set_fail_copyin(bool fail);
 extern "C" void test_set_caller_uid(uint32_t uid);
 extern "C" void test_set_caller_is_lastatus(int value);
+extern "C" void test_set_no_passcode_unlocked(int value);
 
 static size_t packVerifyItem(uint8_t *out, const void *item0, uint32_t len0,
                              const void *item1 = nullptr, uint32_t len1 = 0) {
@@ -1075,6 +1079,33 @@ int main() {
 
     // Load empty dual slots -> fresh passwordless keybag.
     assert(native_aks_keybag_load_slots(test_get_slot(0), test_get_slot(1)) == 0);
+
+    // Passwordless keybag default (sls=3, ss=6) and the opt-in unlocked reporting used by seeded
+    // macOS accounts (aks-nopass-unlocked / native_aks_no_passcode_unlocked): sls=0, ss=4, and the
+    // no-passcode BioUnlock branch issues the same 30 s sls=7 token as the passcode branch.
+    {
+        auto stateField = [&](uint32_t sel, uint64_t handle, const char *key) {
+            uint8_t out[256] = {};
+            uint64_t in[1] = {handle};
+            IOExternalMethodArguments a{in, 1, nullptr, 0, out, sizeof out};
+            assert(c->externalMethod(sel, &a) == kIOReturnSuccess);
+            return derInt(out, a.structureOutputSize, key);
+        };
+        uint64_t in0[1] = {0}, lockFlags[1] = {0};
+        IOExternalMethodArguments a7{in0, 1, lockFlags, 1};
+        assert(c->externalMethod(7, &a7) == kIOReturnSuccess && lockFlags[0] == 6);
+        assert(stateField(17, 0, "sls") == 3 && stateField(17, 0, "ss") == 6);
+        test_set_no_passcode_unlocked(1);
+        assert(c->externalMethod(7, &a7) == kIOReturnSuccess && lockFlags[0] == 4);
+        assert(stateField(17, 0, "sls") == 0 && stateField(17, 0, "ss") == 4);
+        assert(stateField(35, 0, "sls") == 0 && stateField(35, 0, "ss") == 4);
+        assert(native_aks_bio_unlocked() == kIOReturnSuccess);
+        assert(stateField(17, 0, "sls") == 7 && (stateField(17, 0, "ss") & 0x10) != 0);
+        bio_unlock_clear();
+        test_set_no_passcode_unlocked(0);
+        assert(c->externalMethod(7, &a7) == kIOReturnSuccess && lockFlags[0] == 6);
+        assert(stateField(17, 0, "sls") == 3 && stateField(17, 0, "ss") == 6);
+    }
 
     // Legacy wrap before passcode set (must still unwrap after passcode is set!).
     uint64_t wIn[2] = {0, 8}, wOut[1] = {0};
